@@ -119,6 +119,10 @@ export function inferMimeType(filename: string): string {
       return 'application/vnd.openxmlformats-officedocument.presentationml.presentation';
     case 'wasm':
       return 'application/wasm';
+    case 'sqlite':
+    case 'sqlite3':
+    case 'db':
+      return 'application/vnd.sqlite3';
     default:
       return 'text/plain';
   }
@@ -430,16 +434,17 @@ export const INITIAL_CLOUD_FILES: CloudFile[] = [
 
 Welcome to **Monarch IDE & Cloud Studio**, deployed at [ide.freshfood.rocks](https://ide.freshfood.rocks).
 
-This single-page cloud engineering environment connects to Chrome extensions implementing the **Clockie H2 Bridge Protocol v1.3 (\`H2_CLOUD_BRIDGE\`)**, using clean URLs with per-tab \`sessionStorage\` session binding.
+This single-page cloud engineering environment connects to Chrome extensions implementing the **Clockie H2 Bridge Protocol v1.5 (\`H2_CLOUD_BRIDGE\`)**, using clean URLs with per-tab \`sessionStorage\` session binding.
 
 ---
 
 ### Key Capabilities
 - **Monaco & Monarch Engine**: Rich syntax highlighting, custom token lexers, multi-theme engine, and minimap.
-- **H2 Bridge Protocol v1.3 (\`H2_CLOUD_BRIDGE\`)**:
+- **H2 Bridge Protocol v1.5 (\`H2_CLOUD_BRIDGE\`)**:
   - **Unified Connection (\`H2_CONNECT_REQ\`)**: Clean URLs with no hash/query session parameters; extension resolves tab-bound \`launched\` launches or mints \`direct\` sessions automatically.
   - **Drive Root & Multi-Drive Switching**: Switch between connected drives (\`pcloud\`, \`gdrive\`, \`dropbox\`, \`local\`, \`all\`) or step out to \`driveRoot: true\` at any time.
-  - **Lazy Depth & Concurrent Reads**: Incremental folder expansion (\`H2_LIST_FOLDER_REQ\`) and parallel file streaming (\`H2_READ_FILE_REQ\`).
+  - **Real-Time Observation & Optimistic Concurrency**: Live \`H2_FILE_CHANGED_EVENT\` / \`H2_FOLDER_CHANGED_EVENT\` push updates with echo suppression and \`expectedRevision\` clash protection.
+  - **Lazy Depth, Stat & Binary Base64**: Incremental folder expansion (\`H2_LIST_FOLDER_REQ\`), lightweight \`H2_STAT_FILE_REQ\`, and 32 MB guarded binary Base64 transfer (\`H2_READ_FILE_REQ\`).
 - **Multi-File Workspace**: Interactive tree hierarchy including empty folders, nested file creation, workspace search, and live Markdown/media viewing.
 - **Automated CI/CD**: GitHub Actions workflow (\`.github/workflows/deploy.yml\`) deploying to \`ide.freshfood.rocks\`.
 
@@ -525,8 +530,8 @@ export class FreshFoodCloudEngine {
   },
   "extensionBridge": {
     "protocol": "H2_CLOUD_BRIDGE",
-    "protocolVersion": "1.3",
-    "supportedVersions": ["1.3"]
+    "protocolVersion": "1.5",
+    "supportedVersions": ["1.5"]
   }
 }
 `

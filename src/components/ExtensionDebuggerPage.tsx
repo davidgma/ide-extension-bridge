@@ -26,6 +26,7 @@ import {
 } from 'lucide-react';
 import { BridgeMessage, ExtensionStatus, ExtensionHandshakeInfo } from '../types/ide';
 import { H2_SESSION_STORAGE_KEY } from '../utils/h2BridgeClient';
+import { formatFileSize } from '../utils/fileSystem';
 
 interface ExtensionDebuggerPageProps {
   sessionId: string | null;
@@ -50,7 +51,7 @@ export const ExtensionDebuggerPage: React.FC<ExtensionDebuggerPageProps> = ({
   onClearLogs,
   onConnectBridge,
 }) => {
-  const [filter, setFilter] = useState<'all' | 'outgoing' | 'incoming' | 'fileOps' | 'errors'>('all');
+  const [filter, setFilter] = useState<'all' | 'outgoing' | 'incoming' | 'fileOps' | 'push' | 'errors'>('all');
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [isLogCopied, setIsLogCopied] = useState(false);
@@ -76,10 +77,10 @@ export const ExtensionDebuggerPage: React.FC<ExtensionDebuggerPageProps> = ({
   };
 
   const handleCopyAllLogs = () => {
-      const debugReport = {
+    const debugReport = {
       timestamp: new Date().toISOString(),
       protocol: 'H2_CLOUD_BRIDGE',
-      protocolVersion: '1.4',
+      protocolVersion: '1.5',
       storageKey: H2_SESSION_STORAGE_KEY,
       sessionId,
       extensionStatus,
@@ -103,8 +104,16 @@ export const ExtensionDebuggerPage: React.FC<ExtensionDebuggerPageProps> = ({
   const filteredMessages = messagesLog.filter(msg => {
     if (filter === 'outgoing') return msg.direction === 'outgoing';
     if (filter === 'incoming') return msg.direction === 'incoming';
+    if (filter === 'push') {
+      return (
+        msg.type.includes('CHANGED_EVENT') ||
+        msg.type.includes('OBSERVE') ||
+        msg.type.includes('UNOBSERVE')
+      );
+    }
     if (filter === 'fileOps') {
       return (
+        msg.type.includes('STAT_FILE') ||
         msg.type.includes('READ_FILE') ||
         msg.type.includes('SAVE_FILE') ||
         msg.type.includes('DELETE_FILE') ||
@@ -121,6 +130,8 @@ export const ExtensionDebuggerPage: React.FC<ExtensionDebuggerPageProps> = ({
         msg.type.includes('ERROR') ||
         msg.type.includes('FAILED') ||
         msg.type.includes('REFUSED') ||
+        msg.type.includes('CONFLICT') ||
+        msg.type.includes('PAYLOAD_TOO_LARGE') ||
         msg.status === 'error' ||
         msg.status === 'timeout'
       );
@@ -137,7 +148,7 @@ export const ExtensionDebuggerPage: React.FC<ExtensionDebuggerPageProps> = ({
             <Bug className="w-4 h-4" />
           </div>
           <span className="font-bold text-slate-900 dark:text-white text-sm tracking-tight font-sans">
-            Extension Bridge Debugger (v1.4)
+            Extension Bridge Debugger (v1.5)
           </span>
 
           <div
@@ -233,6 +244,17 @@ export const ExtensionDebuggerPage: React.FC<ExtensionDebuggerPageProps> = ({
           </button>
           <button
             type="button"
+            onClick={() => setFilter('push')}
+            className={`px-2 py-0.5 rounded text-[10px] transition ${
+              filter === 'push'
+                ? 'bg-blue-600 text-white font-bold'
+                : 'text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-white'
+            }`}
+          >
+            Watch / Push
+          </button>
+          <button
+            type="button"
             onClick={() => setFilter('errors')}
             className={`px-2 py-0.5 rounded text-[10px] transition ${
               filter === 'errors'
@@ -250,7 +272,7 @@ export const ExtensionDebuggerPage: React.FC<ExtensionDebuggerPageProps> = ({
             type="button"
             onClick={onConnectBridge}
             className="flex items-center gap-1 px-2.5 py-1 rounded bg-blue-600 hover:bg-blue-500 text-white text-[11px] font-sans font-medium transition"
-            title="Send H2_CONNECT_REQ (Protocol v1.4)"
+            title="Send H2_CONNECT_REQ (Protocol v1.5)"
           >
             <Plug className="w-3 h-3" />
             <span>Connect (H2_CONNECT_REQ)</span>
@@ -313,7 +335,7 @@ export const ExtensionDebuggerPage: React.FC<ExtensionDebuggerPageProps> = ({
             <div className="p-2 rounded bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800">
               <div className="text-slate-500 dark:text-zinc-500 text-[9.5px]">Protocol & Mode:</div>
               <div className="text-emerald-700 dark:text-emerald-300 font-semibold">
-                H2_CLOUD_BRIDGE v1.4 ({handshakeInfo?.sessionMode || 'unconnected'})
+                H2_CLOUD_BRIDGE v1.5 ({handshakeInfo?.sessionMode || 'unconnected'})
               </div>
             </div>
 
@@ -369,18 +391,30 @@ export const ExtensionDebuggerPage: React.FC<ExtensionDebuggerPageProps> = ({
           {handshakeInfo?.capabilities && (
             <div className="flex flex-wrap items-center gap-2 text-[10px] text-slate-600 dark:text-zinc-400">
               <span>Capabilities:</span>
-              {Object.entries(handshakeInfo.capabilities).map(([cap, enabled]) => (
-                <span
-                  key={cap}
-                  className={`px-1.5 py-0.5 rounded border ${
-                    enabled
-                      ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-300 dark:border-emerald-500/30'
-                      : 'bg-white dark:bg-zinc-900 text-slate-500 dark:text-zinc-500 border-slate-200 dark:border-zinc-800'
-                  }`}
-                >
-                  {cap}: {enabled ? 'true' : 'false'}
-                </span>
-              ))}
+              {Object.entries(handshakeInfo.capabilities).map(([cap, rawVal]) => {
+                const isNum = typeof rawVal === 'number';
+                const formatted = isNum
+                  ? cap === 'maxPayloadBytes'
+                    ? formatFileSize(rawVal)
+                    : String(rawVal)
+                  : rawVal
+                  ? 'true'
+                  : 'false';
+                return (
+                  <span
+                    key={cap}
+                    className={`px-1.5 py-0.5 rounded border ${
+                      rawVal
+                        ? isNum
+                          ? 'bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 border-blue-300 dark:border-blue-500/30'
+                          : 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-300 dark:border-emerald-500/30'
+                        : 'bg-white dark:bg-zinc-900 text-slate-500 dark:text-zinc-500 border-slate-200 dark:border-zinc-800'
+                    }`}
+                  >
+                    {cap}: {formatted}
+                  </span>
+                );
+              })}
             </div>
           )}
         </div>
@@ -392,7 +426,7 @@ export const ExtensionDebuggerPage: React.FC<ExtensionDebuggerPageProps> = ({
           <div className="p-12 text-center text-slate-500 dark:text-zinc-500 text-xs italic space-y-2">
             <div>No H2_CLOUD_BRIDGE communication logged yet.</div>
             <div className="text-[11px] text-slate-400 dark:text-zinc-600 font-mono">
-              Click Connect (H2_CONNECT_REQ) to start a v1.4 session over window.postMessage.
+              Click Connect (H2_CONNECT_REQ) to start a v1.5 session over window.postMessage.
             </div>
           </div>
         ) : (
@@ -404,9 +438,15 @@ export const ExtensionDebuggerPage: React.FC<ExtensionDebuggerPageProps> = ({
               msg.type.includes('FAILED') ||
               msg.type.includes('REFUSED') ||
               msg.type.includes('TIMEOUT') ||
+              msg.type.includes('PAYLOAD_TOO_LARGE') ||
               msg.status === 'error' ||
               msg.status === 'timeout';
+            const isPushEvent =
+              msg.type.includes('CHANGED_EVENT') ||
+              msg.type.includes('OBSERVE') ||
+              msg.type.includes('UNOBSERVE');
             const isFileOp =
+              msg.type.includes('STAT_FILE') ||
               msg.type.includes('READ_FILE') ||
               msg.type.includes('SAVE_FILE') ||
               msg.type.includes('DELETE_FILE') ||
@@ -425,6 +465,8 @@ export const ExtensionDebuggerPage: React.FC<ExtensionDebuggerPageProps> = ({
                 className={`rounded border transition cursor-pointer text-[11px] ${
                   isError
                     ? 'bg-red-50/80 dark:bg-red-950/20 border-red-300 dark:border-red-500/40 hover:border-red-500 dark:hover:border-red-400'
+                    : isPushEvent
+                    ? 'bg-blue-50/70 dark:bg-blue-950/20 border-blue-200 dark:border-blue-500/30 hover:border-blue-400 dark:hover:border-blue-400/60'
                     : isFileOp
                     ? 'bg-emerald-50/60 dark:bg-emerald-950/20 border-emerald-200 dark:border-emerald-500/30 hover:border-emerald-400 dark:hover:border-emerald-400/60'
                     : 'bg-slate-50 dark:bg-zinc-900/50 border-slate-200 dark:border-zinc-800 hover:border-slate-300 dark:hover:border-zinc-700'
@@ -467,6 +509,8 @@ export const ExtensionDebuggerPage: React.FC<ExtensionDebuggerPageProps> = ({
                       className={`font-semibold font-mono truncate ${
                         isError
                           ? 'text-red-700 dark:text-red-400'
+                          : isPushEvent
+                          ? 'text-blue-700 dark:text-blue-300'
                           : isFileOp
                           ? 'text-emerald-700 dark:text-emerald-300'
                           : 'text-slate-900 dark:text-white'

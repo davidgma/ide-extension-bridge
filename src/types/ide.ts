@@ -1,6 +1,8 @@
 /**
- * Core TypeScript definitions for Monarch IDE & Clockie H2 Bridge Protocol v1.4 (H2_CLOUD_BRIDGE).
- * Zero-URL session binding via per-tab sessionStorage and unified H2_CONNECT_REQ/RES startup.
+ * Core TypeScript definitions for Monarch IDE & Clockie H2 Bridge Protocol v1.5 (H2_CLOUD_BRIDGE).
+ * Zero-URL session binding via per-tab sessionStorage, unified H2_CONNECT_REQ/RES startup,
+ * real-time file/folder observation, optimistic concurrency (revision / expectedRevision),
+ * lightweight stat, and binary Base64 transfer with 32 MB payload guard.
  *
  * Official Documentation:
  * - TypeScript Handbook: https://www.typescriptlang.org/docs/
@@ -15,6 +17,17 @@ export type ExtensionStatus = 'connected' | 'disconnected' | 'connecting';
 export type H2AccessMode = 'readwrite' | 'readonly';
 
 export type H2SessionMode = 'launched' | 'direct';
+
+export type H2WatchQuality = 'cloud-push' | 'cloud-poll' | 'native' | 'local-poll';
+
+export type H2ChangeEventType =
+  | 'modified'
+  | 'created'
+  | 'deleted'
+  | 'moved'
+  | 'renamed'
+  | 'resync_required'
+  | 'watch_error';
 
 export interface H2DriveStatus {
   connected: boolean;
@@ -35,6 +48,12 @@ export interface H2Capabilities {
   lazyRead?: boolean;
   listFolder?: boolean;
   workspaceTreeDepth?: boolean;
+  statFile?: boolean;
+  observeFiles?: boolean;
+  observeFolders?: boolean;
+  expectedRevision?: boolean;
+  binaryBase64?: boolean;
+  maxPayloadBytes?: number;
   multiDrive?: boolean;
   driveRootSwitch?: boolean;
   save?: boolean;
@@ -49,6 +68,30 @@ export interface H2Capabilities {
   trashByDefault?: boolean;
 }
 
+export interface H2ActiveObservation {
+  observationId: string;
+  targetType: 'file' | 'folder';
+  provider: CloudProvider;
+  relativePath: string;
+  driveRoot: boolean;
+  fileId?: string;
+  folderId?: string;
+  recursive?: boolean;
+  watchQuality?: H2WatchQuality;
+  pollIntervalMs?: number;
+  debounceMs?: number;
+  startedAt: string;
+}
+
+export interface ExternalChangeInfo {
+  eventType: 'modified' | 'deleted' | 'conflict';
+  currentRevision?: string;
+  modifiedMs?: number;
+  sizeBytes?: number;
+  originClientName?: string | null;
+  message?: string;
+}
+
 export interface CloudFile {
   /** Stable client-side key for React rendering and open tabs */
   id: string;
@@ -60,6 +103,8 @@ export interface CloudFile {
   parentId?: string;
   /** Parent folder relative path (e.g. "src" or "") */
   parentRelativePath?: string;
+  /** Provider-agnostic normalized revision string for v1.5 optimistic concurrency (expectedRevision) */
+  revision?: string;
   /** File or folder name (e.g. "index.ts" or "Untitled-1") */
   name: string;
   /** Relative path within workspace/drive root (e.g. "src/index.ts") */
@@ -68,6 +113,8 @@ export interface CloudFile {
   content: string;
   /** Monotonic counter bumped only when content arrives from an external source (not local typing) */
   externalVersion?: number;
+  /** Non-destructive conflict / external modification banner info from v1.5 watch events or save conflicts */
+  externalChange?: ExternalChangeInfo | null;
   /** True when created via File -> New and not yet saved to any cloud drive */
   isUntitled?: boolean;
   /** True when H2_WORKSPACE_TREE metadata has been hydrated with file content via H2_READ_FILE_RES */
@@ -161,6 +208,8 @@ export type H2MessageType =
   | 'H2_WORKSPACE_TREE'
   | 'H2_LIST_FOLDER_REQ'
   | 'H2_LIST_FOLDER_RES'
+  | 'H2_STAT_FILE_REQ'
+  | 'H2_STAT_FILE_RES'
   | 'H2_READ_FILE_REQ'
   | 'H2_READ_FILE_RES'
   | 'H2_SAVE_FILE_REQ'
@@ -175,6 +224,14 @@ export type H2MessageType =
   | 'H2_MOVE_FILE_RES'
   | 'H2_MOVE_FOLDER_REQ'
   | 'H2_MOVE_FOLDER_RES'
+  | 'H2_OBSERVE_FILE_REQ'
+  | 'H2_OBSERVE_FILE_RES'
+  | 'H2_OBSERVE_FOLDER_REQ'
+  | 'H2_OBSERVE_FOLDER_RES'
+  | 'H2_UNOBSERVE_REQ'
+  | 'H2_UNOBSERVE_RES'
+  | 'H2_FILE_CHANGED_EVENT'
+  | 'H2_FOLDER_CHANGED_EVENT'
   | 'H2_DISCONNECT_REQ'
   | 'H2_DISCONNECT_RES'
   | 'H2_SYSTEM_EVENT';

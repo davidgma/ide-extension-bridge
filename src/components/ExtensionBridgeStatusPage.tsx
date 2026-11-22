@@ -1,8 +1,8 @@
 /**
- * Full-Page Extension Bridge Status Editor Tab View (Step 2).
- * Replaces the old ExtensionBridgeModal overlay with a full-bleed editor tab
- * displaying Clockie H2 Bridge v1.4 connection status, Connect/Disconnect controls,
- * per-tab sessionStorage details, drives, capabilities, live message stream, and protocol spec.
+ * Full-Page Extension Bridge Status Editor Tab View.
+ * Displays Clockie H2 Bridge v1.5 connection status, Connect/Disconnect controls,
+ * per-tab sessionStorage details, drives, capabilities (including maxPayloadBytes),
+ * active real-time file/folder observations, live message stream, and protocol spec.
  *
  * Official Documentation:
  * - React: https://react.dev/reference/react
@@ -22,9 +22,17 @@ import {
   HardDrive,
   AlertTriangle,
   Lock,
+  Eye,
+  StopCircle,
 } from 'lucide-react';
-import { BridgeMessage, ExtensionStatus, ExtensionHandshakeInfo } from '../types/ide';
+import {
+  BridgeMessage,
+  ExtensionStatus,
+  ExtensionHandshakeInfo,
+  H2ActiveObservation,
+} from '../types/ide';
 import { H2_SESSION_STORAGE_KEY } from '../utils/h2BridgeClient';
+import { formatFileSize } from '../utils/fileSystem';
 
 interface ExtensionBridgeStatusPageProps {
   sessionId: string | null;
@@ -33,6 +41,8 @@ interface ExtensionBridgeStatusPageProps {
   connectionError: string | null;
   connectionReasonCode: string | null;
   messagesLog: BridgeMessage[];
+  activeObservations?: H2ActiveObservation[];
+  onUnobserve?: (observationId: string) => void;
   onConnectBridge: () => void;
   onStopBridge: () => void;
   onClearLogs: () => void;
@@ -46,6 +56,8 @@ export const ExtensionBridgeStatusPage: React.FC<ExtensionBridgeStatusPageProps>
   connectionError,
   connectionReasonCode,
   messagesLog,
+  activeObservations = [],
+  onUnobserve,
   onConnectBridge,
   onStopBridge,
   onClearLogs,
@@ -56,6 +68,7 @@ export const ExtensionBridgeStatusPage: React.FC<ExtensionBridgeStatusPageProps>
   const capabilityEntries: Array<{
     key: keyof NonNullable<ExtensionHandshakeInfo['capabilities']>;
     label: string;
+    isBytes?: boolean;
   }> = [
     { key: 'lazyTree', label: 'Lazy Tree' },
     { key: 'lazyRead', label: 'Lazy Read' },
@@ -63,6 +76,12 @@ export const ExtensionBridgeStatusPage: React.FC<ExtensionBridgeStatusPageProps>
     { key: 'workspaceTreeDepth', label: 'Tree Depth' },
     { key: 'multiDrive', label: 'Multi-Drive' },
     { key: 'driveRootSwitch', label: 'Drive Root Switch' },
+    { key: 'statFile', label: 'Stat File' },
+    { key: 'observeFiles', label: 'Observe Files' },
+    { key: 'observeFolders', label: 'Observe Folders' },
+    { key: 'expectedRevision', label: 'Expected Revision' },
+    { key: 'binaryBase64', label: 'Binary Base64' },
+    { key: 'maxPayloadBytes', label: 'Max Payload', isBytes: true },
     { key: 'save', label: 'Save Files' },
     { key: 'createFiles', label: 'Create Files' },
     { key: 'createFolders', label: 'Create Folders' },
@@ -84,12 +103,12 @@ export const ExtensionBridgeStatusPage: React.FC<ExtensionBridgeStatusPageProps>
     {
       type: 'Type 1a/1b: H2_CONNECT_REQ / H2_CONNECT_RES',
       direction: 'Unified Startup',
-      desc: 'Connects with previousSessionId from sessionStorage and supportedVersions: ["1.4"]; returns sessionMode, launchedScope, accessMode, and drives.',
+      desc: 'Connects with previousSessionId from sessionStorage and supportedVersions: ["1.5"]; returns sessionMode, launchedScope, accessMode, drives, and v1.5 capabilities.',
     },
     {
       type: 'Type 2a: H2_WORKSPACE_TREE_REQ / H2_WORKSPACE_TREE',
       direction: 'Bidirectional',
-      desc: 'Requests depth-limited metadata trees with optional provider and driveRoot: true/false.',
+      desc: 'Requests depth-limited metadata trees (with normalized file revisions) with optional provider and driveRoot: true/false.',
     },
     {
       type: 'Type 2b/2c: H2_LIST_FOLDER_REQ / H2_LIST_FOLDER_RES',
@@ -97,44 +116,69 @@ export const ExtensionBridgeStatusPage: React.FC<ExtensionBridgeStatusPageProps>
       desc: 'Lazily expands folders with childrenLoaded: false (supports driveRoot switching).',
     },
     {
-      type: 'Type 3/4: H2_READ_FILE_REQ / H2_READ_FILE_RES',
-      direction: 'Concurrent Safe',
-      desc: 'Lazily reads utf-8 or base64 file content (supports concurrent Promise.all calls).',
+      type: 'Type 3a/3b: H2_STAT_FILE_REQ / H2_STAT_FILE_RES',
+      direction: 'Lightweight (v1.5)',
+      desc: 'Fetches exists, fileId, normalized revision, modifiedMs, and sizeBytes without downloading file bytes.',
     },
     {
-      type: 'Type 5/6: H2_SAVE_FILE_REQ / H2_SAVE_FILE_RES',
-      direction: 'Readwrite Only',
-      desc: 'Saves edits or creates files/subdirectories via relativePath, provider, and driveRoot.',
+      type: 'Type 4a/4b: H2_READ_FILE_REQ / H2_READ_FILE_RES',
+      direction: 'Text & Base64 Binary',
+      desc: 'Lazily reads utf-8 text or base64 binary files (including SQLite DBs up to 32 MB) and returns revision.',
     },
     {
-      type: 'Type 7/8: H2_DELETE_FILE_REQ / H2_DELETE_FILE_RES',
+      type: 'Type 5a/5b: H2_SAVE_FILE_REQ / H2_SAVE_FILE_RES',
+      direction: 'Optimistic Concurrency',
+      desc: 'Saves text or base64 binary files with optional expectedRevision (or "NONE" for create-only); returns CONFLICT on external changes.',
+    },
+    {
+      type: 'Type 6a/6b: H2_DELETE_FILE_REQ / H2_DELETE_FILE_RES',
       direction: 'Readwrite Only',
       desc: 'Deletes or trashes individual files.',
     },
     {
-      type: 'Type 9/10: H2_CREATE_FOLDER_REQ / H2_CREATE_FOLDER_RES',
+      type: 'Type 7a/7b: H2_CREATE_FOLDER_REQ / H2_CREATE_FOLDER_RES',
       direction: 'Readwrite Only',
       desc: 'Creates nested folders in the cloud and returns folderId, folderName, and relativePath.',
     },
     {
-      type: 'Type 11/12: H2_DELETE_FOLDER_REQ / H2_DELETE_FOLDER_RES',
+      type: 'Type 8a/8b: H2_DELETE_FOLDER_REQ / H2_DELETE_FOLDER_RES',
       direction: 'Readwrite Only',
       desc: 'Recursively deletes or trashes a folder by relativePath or folderId.',
     },
     {
-      type: 'Type 13/14: H2_MOVE_FILE_REQ / H2_MOVE_FILE_RES',
+      type: 'Type 9a/9b: H2_MOVE_FILE_REQ / H2_MOVE_FILE_RES',
       direction: 'Same-Drive Native',
       desc: 'Native same-drive file move or rename (cross-drive moves are disallowed).',
     },
     {
-      type: 'Type 15/16: H2_MOVE_FOLDER_REQ / H2_MOVE_FOLDER_RES',
+      type: 'Type 10a/10b: H2_MOVE_FOLDER_REQ / H2_MOVE_FOLDER_RES',
       direction: 'Same-Drive Native',
       desc: 'Native same-drive folder pointer move or rename (rejects self/descendant targets).',
     },
     {
-      type: 'Type 17a/17b: H2_DISCONNECT_REQ / H2_DISCONNECT_RES',
+      type: 'Type 11a/11b: H2_OBSERVE_FILE_REQ / H2_OBSERVE_FILE_RES',
+      direction: 'Real-Time Watch (v1.5)',
+      desc: 'Subscribes to live change events for a single file; reports watchQuality (cloud-push, cloud-poll, native, local-poll).',
+    },
+    {
+      type: 'Type 12a/12b: H2_OBSERVE_FOLDER_REQ / H2_OBSERVE_FOLDER_RES',
+      direction: 'Real-Time Watch (v1.5)',
+      desc: 'Subscribes to live file/folder change events within a folder (direct or recursive).',
+    },
+    {
+      type: 'Type 13a/13b: H2_UNOBSERVE_REQ / H2_UNOBSERVE_RES',
+      direction: 'Real-Time Watch (v1.5)',
+      desc: 'Stops a specific observationId or all observations ({ all: true }) for this session.',
+    },
+    {
+      type: 'Type 14 & 15: H2_FILE_CHANGED_EVENT / H2_FOLDER_CHANGED_EVENT',
+      direction: 'Unsolicited Push (v1.5)',
+      desc: 'Live push events (no requestId) with eventType, revision, and originSessionId for echo suppression.',
+    },
+    {
+      type: 'Type 16a/16b: H2_DISCONNECT_REQ / H2_DISCONNECT_RES',
       direction: 'Bidirectional',
-      desc: 'Tears down active session cleanly and clears sessionStorage.',
+      desc: 'Tears down active session and watchers cleanly and clears sessionStorage.',
     },
   ];
 
@@ -150,11 +194,11 @@ export const ExtensionBridgeStatusPage: React.FC<ExtensionBridgeStatusPageProps>
             <h2 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
               <span>Extension Bridge Status</span>
               <span className="text-xs px-2 py-0.5 rounded-full font-mono bg-blue-50 dark:bg-blue-950/70 border border-blue-200 dark:border-blue-500/40 text-blue-700 dark:text-blue-300 font-normal">
-                H2_CLOUD_BRIDGE v1.4
+                H2_CLOUD_BRIDGE v1.5
               </span>
             </h2>
             <p className="text-xs text-slate-500 dark:text-zinc-400">
-              Zero-URL per-tab sessionStorage binding with unified H2_CONNECT_REQ startup over window.postMessage.
+              Zero-URL per-tab sessionStorage binding with real-time observation, optimistic concurrency, and binary Base64 transfer.
             </p>
           </div>
         </div>
@@ -239,7 +283,7 @@ export const ExtensionBridgeStatusPage: React.FC<ExtensionBridgeStatusPageProps>
             type="button"
             onClick={onConnectBridge}
             className="px-2.5 py-1 text-xs rounded bg-emerald-600 hover:bg-emerald-500 text-white font-medium transition flex items-center gap-1"
-            title="Send H2_CONNECT_REQ (Protocol v1.4)"
+            title="Send H2_CONNECT_REQ (Protocol v1.5)"
           >
             <Plug className="w-3 h-3" />
             <span>Connect (H2_CONNECT_REQ)</span>
@@ -269,7 +313,7 @@ export const ExtensionBridgeStatusPage: React.FC<ExtensionBridgeStatusPageProps>
               : 'border-transparent text-slate-500 dark:text-zinc-400 hover:text-slate-800 dark:hover:text-zinc-200'
           }`}
         >
-          Protocol v1.4 Specification
+          Protocol v1.5 Specification
         </button>
       </div>
 
@@ -295,7 +339,7 @@ export const ExtensionBridgeStatusPage: React.FC<ExtensionBridgeStatusPageProps>
                     )}
                     {connectionReasonCode === 'UNSUPPORTED_VERSION' && (
                       <p className="text-slate-700 dark:text-zinc-300 text-[11px]">
-                        This web app requires H2_CLOUD_BRIDGE v1.4. Update your Clockie H2 extension to v1.4+.
+                        This web app requires H2_CLOUD_BRIDGE v1.5. Update your Clockie H2 extension to v1.5+.
                       </p>
                     )}
                   </div>
@@ -326,18 +370,29 @@ export const ExtensionBridgeStatusPage: React.FC<ExtensionBridgeStatusPageProps>
                       <span>Capabilities ({handshakeInfo.accessMode || 'readwrite'})</span>
                     </h4>
                     <div className="flex flex-wrap gap-1.5">
-                      {capabilityEntries.map(({ key, label }) => {
-                        const enabled = handshakeInfo.capabilities?.[key];
+                      {capabilityEntries.map(({ key, label, isBytes }) => {
+                        const rawVal = handshakeInfo.capabilities?.[key];
+                        const isNumber = typeof rawVal === 'number';
+                        const isTruthy = Boolean(rawVal);
+                        const displayValue = isNumber
+                          ? isBytes
+                            ? formatFileSize(rawVal)
+                            : String(rawVal)
+                          : isTruthy
+                          ? 'yes'
+                          : 'no';
                         return (
                           <span
                             key={key}
                             className={`px-2 py-0.5 rounded text-[11px] font-mono border ${
-                              enabled
-                                ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-300 dark:border-emerald-500/30'
+                              isTruthy
+                                ? isNumber
+                                  ? 'bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 border-blue-300 dark:border-blue-500/30'
+                                  : 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-300 dark:border-emerald-500/30'
                                 : 'bg-white dark:bg-zinc-950 text-slate-500 dark:text-zinc-500 border-slate-200 dark:border-zinc-800'
                             }`}
                           >
-                            {label}: {enabled ? 'yes' : 'no'}
+                            {label}: {displayValue}
                           </span>
                         );
                       })}
@@ -384,6 +439,66 @@ export const ExtensionBridgeStatusPage: React.FC<ExtensionBridgeStatusPageProps>
                       </div>
                     )}
                   </div>
+                </div>
+              )}
+
+              {/* Active v1.5 Real-Time File & Folder Observations */}
+              {extensionStatus === 'connected' && (
+                <div className="p-4 rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-900/50 space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <h4 className="text-xs font-semibold text-slate-900 dark:text-zinc-200 flex items-center gap-2">
+                      <Eye className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                      <span>Active Live Observations ({activeObservations.length})</span>
+                    </h4>
+                    <span className="text-[11px] text-slate-500 dark:text-zinc-400">
+                      Auto-watches the currently active cloud file
+                    </span>
+                  </div>
+
+                  {activeObservations.length === 0 ? (
+                    <div className="text-[11px] text-slate-500 dark:text-zinc-500 italic">
+                      No active observations. Open a cloud-backed file to subscribe via H2_OBSERVE_FILE_REQ.
+                    </div>
+                  ) : (
+                    <div className="space-y-1.5">
+                      {activeObservations.map(obs => (
+                        <div
+                          key={obs.observationId}
+                          className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg bg-white dark:bg-zinc-950 border border-slate-200 dark:border-zinc-800 text-[11px] font-mono"
+                        >
+                          <div className="flex flex-wrap items-center gap-2 min-w-0">
+                            <span className="px-1.5 py-0.5 rounded bg-blue-50 dark:bg-blue-950/70 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-500/30 text-[10px]">
+                              {obs.targetType}
+                            </span>
+                            <span className="text-slate-900 dark:text-zinc-100 truncate">
+                              {obs.provider}/{obs.relativePath || '/'}
+                            </span>
+                            {obs.watchQuality && (
+                              <span className="px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/70 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-500/30 text-[10px]">
+                                {obs.watchQuality}
+                              </span>
+                            )}
+                            {typeof obs.pollIntervalMs === 'number' && (
+                              <span className="text-slate-500 dark:text-zinc-400 text-[10px]">
+                                poll: {obs.pollIntervalMs}ms
+                              </span>
+                            )}
+                          </div>
+                          {onUnobserve && (
+                            <button
+                              type="button"
+                              onClick={() => onUnobserve(obs.observationId)}
+                              className="px-2 py-0.5 rounded bg-red-50 dark:bg-red-950/70 hover:bg-red-100 dark:hover:bg-red-900 text-red-700 dark:text-red-300 border border-red-200 dark:border-red-500/30 text-[10px] font-sans font-medium flex items-center gap-1 transition"
+                              title="Send H2_UNOBSERVE_REQ"
+                            >
+                              <StopCircle className="w-3 h-3" />
+                              <span>Stop</span>
+                            </button>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -445,7 +560,7 @@ export const ExtensionBridgeStatusPage: React.FC<ExtensionBridgeStatusPageProps>
             <div className="space-y-4">
               <div className="p-4 rounded-xl border border-blue-300 dark:border-blue-500/30 bg-blue-50 dark:bg-blue-950/20 text-xs text-slate-700 dark:text-zinc-300 space-y-1.5">
                 <div className="font-semibold text-slate-900 dark:text-white">
-                  Zero-URL Session & Envelope Rules (v1.4)
+                  Zero-URL Session & Envelope Rules (v1.5)
                 </div>
                 <p>
                   URLs stay 100% clean (no <code className="text-red-700 dark:text-red-300 font-mono">#h2Session</code> or{' '}

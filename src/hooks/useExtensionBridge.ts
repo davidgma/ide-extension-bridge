@@ -1,5 +1,5 @@
 /**
- * React hook managing the Clockie H2 Bridge Protocol v1.4 (H2_CLOUD_BRIDGE) lifecycle:
+ * React hook managing the Clockie H2 Bridge Protocol v1.5 (H2_CLOUD_BRIDGE) lifecycle:
  * 1. Zero-URL Session Binding: never reads or writes #h2Session or ?h2Session in window.location;
  *    stores active sessionId strictly in per-tab window.sessionStorage ("h2_bridge_session_id").
  * 2. Unified Startup (H2_CONNECT_REQ / H2_CONNECT_RES): sends previousSessionId from sessionStorage
@@ -7,9 +7,11 @@
  * 3. Custom "Monarch IDE" Shortcut Launch: when launched on pcloud file "Monarch IDE", immediately opens
  *    a new untitled file and fetches pcloud driveRoot asynchronously in the background.
  * 4. Multi-drive & driveRoot switching (switchDriveRoot / requestWorkspaceTree / listFolder).
- * 5. Lazy / concurrent file reads (readCloudFile / readMultipleCloudFiles via Promise.all).
- * 6. Access mode (readwrite / readonly) and capability guards for saves, folders, moves, and deletes.
- * 7. Clean teardown on pagehide and explicit disconnect (H2_DISCONNECT_REQ).
+ * 5. Lightweight stat (statCloudFile), lazy / concurrent text & binary Base64 reads (32 MB guard).
+ * 6. Optimistic concurrency via normalized revision / expectedRevision with CONFLICT reporting.
+ * 7. Real-time file & folder observation (H2_OBSERVE_FILE / H2_OBSERVE_FOLDER / H2_UNOBSERVE)
+ *    with unsolicited push events (H2_FILE_CHANGED_EVENT / H2_FOLDER_CHANGED_EVENT) and echo suppression.
+ * 8. Clean teardown on pagehide and explicit disconnect (H2_UNOBSERVE_REQ + H2_DISCONNECT_REQ).
  *
  * Official Documentation:
  * - React Hooks: https://react.dev/reference/react
@@ -26,25 +28,35 @@ import {
   BridgeMessage,
   DispatchTargetInfo,
   H2DriveStatus,
+  H2ActiveObservation,
   DirectStartupDriveMode,
 } from '../types/ide';
 import {
   H2_PROTOCOL,
+  H2_PROTOCOL_VERSION,
   H2_SESSION_STORAGE_KEY,
+  H2_DEFAULT_MAX_PAYLOAD_BYTES,
   H2BridgeClient,
   H2BridgeError,
   H2WorkspaceTree,
+  H2StatFileRes,
   H2SaveFileRes,
   H2DeleteFileRes,
   H2CreateFolderRes,
   H2DeleteFolderRes,
   H2MoveFileRes,
   H2MoveFolderRes,
+  H2ObserveFileRes,
+  H2ObserveFolderRes,
+  H2UnobserveRes,
+  H2FileChangedEvent,
+  H2FolderChangedEvent,
 } from '../utils/h2BridgeClient';
 import {
   inferMimeType,
   isKnownBinaryExtension,
   shouldRequestBase64,
+  formatFileSize,
 } from '../utils/fileSystem';
 
 export interface H2MoveErrorInfo {
@@ -57,6 +69,29 @@ export interface H2MoveErrorInfo {
   overwrite: boolean;
   error: string;
   reasonCode: string | null;
+}
+
+/** Reported when H2_SAVE_FILE_REQ fails with reasonCode === "CONFLICT" (v1.5 optimistic concurrency) */
+export interface H2SaveConflictInfo {
+  localId: string;
+  relativePath: string;
+  provider: CloudProvider;
+  currentRevision?: string;
+  exists?: boolean;
+  modifiedMs?: number;
+  sizeBytes?: number;
+  fileId?: string;
+  error: string;
+}
+
+/** Helper to estimate raw payload byte size for utf-8 text or base64 binary strings */
+function estimatePayloadBytes(content: string, encoding: 'utf-8' | 'base64'): number {
+  if (!content) return 0;
+  if (encoding === 'base64') {
+    const clean = content.replace(/\s+/g, '').replace(/=+$/, '');
+    return Math.floor((clean.length * 3) / 4);
+  }
+  return new Blob([content]).size;
 }
 
 interface UseExtensionBridgeProps {
@@ -78,6 +113,9 @@ interface UseExtensionBridgeProps {
   onFileContentLoadError?: (relativePath: string, error: string) => void;
   onFileSaveConfirmed?: (localId: string, res: H2SaveFileRes, savedContent: string) => void;
   onFileSaveError?: (localId: string, error: string) => void;
+  onFileSaveConflict?: (info: H2SaveConflictInfo) => void;
+  onFileChangedEvent?: (event: H2FileChangedEvent, meta: { isSelfOrigin: boolean }) => void;
+  onFolderChangedEvent?: (event: H2FolderChangedEvent, meta: { isSelfOrigin: boolean }) => void;
   onItemDeleted?: (
     itemType: 'file' | 'folder',
     relativePath: string,
@@ -165,6 +203,7 @@ function mapTreePayloadToCloudFiles(
       mimeType: file.mimeType || inferMimeType(file.name),
       contentType: file.contentType,
       encoding: file.encoding,
+      revision: file.revision,
       size: file.sizeBytes,
       modifiedMs: file.modifiedMs,
       lastModified: file.modifiedMs ? new Date(file.modifiedMs).toLocaleTimeString() : undefined,
@@ -201,6 +240,9 @@ export function useExtensionBridge({
   onFileContentLoadError,
   onFileSaveConfirmed,
   onFileSaveError,
+  onFileSaveConflict,
+  onFileChangedEvent,
+  onFolderChangedEvent,
   onItemDeleted,
   onItemDeleteError,
   onFolderCreated,
@@ -218,6 +260,7 @@ export function useExtensionBridge({
   const [connectionError, setConnectionError] = useState<string | null>(null);
   const [connectionReasonCode, setConnectionReasonCode] = useState<string | null>(null);
   const [messagesLog, setMessagesLog] = useState<BridgeMessage[]>([]);
+  const [activeObservations, setActiveObservations] = useState<H2ActiveObservation[]>([]);
   const [isSaving, setIsSaving] = useState(false);
 
   const clientRef = useRef<H2BridgeClient | null>(null);
@@ -240,6 +283,9 @@ export function useExtensionBridge({
   const onFileContentLoadErrorRef = useRef(onFileContentLoadError);
   const onFileSaveConfirmedRef = useRef(onFileSaveConfirmed);
   const onFileSaveErrorRef = useRef(onFileSaveError);
+  const onFileSaveConflictRef = useRef(onFileSaveConflict);
+  const onFileChangedEventRef = useRef(onFileChangedEvent);
+  const onFolderChangedEventRef = useRef(onFolderChangedEvent);
   const onItemDeletedRef = useRef(onItemDeleted);
   const onItemDeleteErrorRef = useRef(onItemDeleteError);
   const onFolderCreatedRef = useRef(onFolderCreated);
@@ -282,6 +328,18 @@ export function useExtensionBridge({
   useEffect(() => {
     onFileSaveErrorRef.current = onFileSaveError;
   }, [onFileSaveError]);
+
+  useEffect(() => {
+    onFileSaveConflictRef.current = onFileSaveConflict;
+  }, [onFileSaveConflict]);
+
+  useEffect(() => {
+    onFileChangedEventRef.current = onFileChangedEvent;
+  }, [onFileChangedEvent]);
+
+  useEffect(() => {
+    onFolderChangedEventRef.current = onFolderChangedEvent;
+  }, [onFolderChangedEvent]);
 
   useEffect(() => {
     onItemDeletedRef.current = onItemDeleted;
@@ -490,11 +548,12 @@ export function useExtensionBridge({
     []
   );
 
-  /** Type 9a/9b: Explicit disconnect + sessionStorage cleanup */
+  /** Type 16a/16b: Unobserve active watchers + explicit disconnect + sessionStorage cleanup */
   const stopBridge = useCallback(async () => {
     manuallyDisconnectedRef.current = true;
     const activeSid = clientRef.current?.sessionId || sessionId;
     if (clientRef.current) {
+      await clientRef.current.unobserve({ all: true }).catch(() => {});
       await clientRef.current.disconnect();
       clientRef.current = null;
     } else {
@@ -504,13 +563,14 @@ export function useExtensionBridge({
         // Ignore storage errors
       }
     }
+    setActiveObservations([]);
     setExtensionStatus('disconnected');
     setHandshakeInfo(null);
     setSessionId(null);
     logMessageRef.current(
       'event',
       'H2_SYSTEM_EVENT',
-      { message: 'Extension bridge session closed (H2_DISCONNECT_REQ)' },
+      { message: 'Extension bridge session closed (H2_UNOBSERVE_REQ + H2_DISCONNECT_REQ)' },
       'sent',
       undefined,
       activeSid
@@ -584,7 +644,7 @@ export function useExtensionBridge({
     [requestWorkspaceTree]
   );
 
-  /** Unified v1.3 connection via H2_CONNECT_REQ (replaces launched handshake + direct connect) */
+  /** Unified v1.5 connection via H2_CONNECT_REQ */
   const startBridge = useCallback(
     async (options?: { silentTimeout?: boolean }) => {
       const silentTimeout = Boolean(options?.silentTimeout);
@@ -596,6 +656,7 @@ export function useExtensionBridge({
         clientRef.current = null;
       }
 
+      setActiveObservations([]);
       setConnectionError(null);
       setConnectionReasonCode(null);
       setExtensionStatus('connecting');
@@ -633,6 +694,21 @@ export function useExtensionBridge({
             clientRef.current?.sessionId || null
           );
         },
+      });
+
+      // Attach v1.5 real-time push event listeners with echo suppression metadata
+      client.onFileChanged(evt => {
+        const isSelfOrigin = Boolean(
+          evt.originSessionId && client.sessionId && evt.originSessionId === client.sessionId
+        );
+        onFileChangedEventRef.current?.(evt, { isSelfOrigin });
+      });
+
+      client.onFolderChanged(evt => {
+        const isSelfOrigin = Boolean(
+          evt.originSessionId && client.sessionId && evt.originSessionId === client.sessionId
+        );
+        onFolderChangedEventRef.current?.(evt, { isSelfOrigin });
       });
 
       clientRef.current = client;
@@ -694,7 +770,7 @@ export function useExtensionBridge({
           setSessionId(res.sessionId);
           setHandshakeInfo({
             name: 'Clockie H2 Extension',
-            version: res.negotiatedVersion || '1.4',
+            version: res.negotiatedVersion || H2_PROTOCOL_VERSION,
             sessionId: res.sessionId,
             sessionMode: res.sessionMode,
             accessMode: res.accessMode || 'readwrite',
@@ -893,7 +969,7 @@ export function useExtensionBridge({
     [applyTreeResult, handshakeInfo?.driveRootActive]
   );
 
-  /** Type 3/4: Lazy individual file content read */
+  /** Type 4: Lazy individual file content read (captures v1.5 revision & handles PAYLOAD_TOO_LARGE) */
   const readCloudFile = useCallback(
     async (file: CloudFile, encodingOverride?: 'utf-8' | 'base64') => {
       const client = clientRef.current;
@@ -933,6 +1009,8 @@ export function useExtensionBridge({
           contentType: res.contentType,
           encoding: res.encoding,
           content: res.content ?? '',
+          revision: res.revision ?? file.revision,
+          externalChange: null,
           size: res.sizeBytes,
           modifiedMs: res.modifiedMs,
           lastModified: res.modifiedMs
@@ -946,13 +1024,25 @@ export function useExtensionBridge({
           isDirty: false,
         });
       } catch (err: any) {
+        if (err instanceof H2BridgeError && err.reasonCode === 'PAYLOAD_TOO_LARGE') {
+          const maxBytes =
+            err.maxPayloadBytes ??
+            handshakeInfo?.capabilities?.maxPayloadBytes ??
+            H2_DEFAULT_MAX_PAYLOAD_BYTES;
+          const actualLabel = err.sizeBytes ? ` (${formatFileSize(err.sizeBytes)})` : '';
+          onFileContentLoadErrorRef.current?.(
+            file.path,
+            `File exceeds the v1.5 bridge payload limit of ${formatFileSize(maxBytes)}${actualLabel}.`
+          );
+          return;
+        }
         onFileContentLoadErrorRef.current?.(file.path, err?.message || 'Failed to read file');
       }
     },
-    [handshakeInfo?.driveRootActive]
+    [handshakeInfo?.driveRootActive, handshakeInfo?.capabilities?.maxPayloadBytes]
   );
 
-  /** Type 3/4 Concurrent Batch: Fetch multiple files simultaneously via Promise.all */
+  /** Type 4 Concurrent Batch: Fetch multiple files simultaneously via Promise.all */
   const readMultipleCloudFiles = useCallback(
     async (filesToRead: CloudFile[]) => {
       const client = clientRef.current;
@@ -991,6 +1081,8 @@ export function useExtensionBridge({
           contentType: res.contentType,
           encoding: res.encoding,
           content: res.content ?? '',
+          revision: res.revision ?? orig.revision,
+          externalChange: null,
           size: res.sizeBytes,
           modifiedMs: res.modifiedMs,
           lastModified: res.modifiedMs
@@ -1008,9 +1100,16 @@ export function useExtensionBridge({
     [handshakeInfo?.driveRootActive]
   );
 
-  /** Type 5/6: Save existing file or create new file/subdirectories (guarded by accessMode, capability & in-flight deduplication) */
+  /**
+   * Type 5: Save existing file or create new file/subdirectories.
+   * Enforces v1.5 maxPayloadBytes guard, sends expectedRevision for optimistic concurrency,
+   * and routes CONFLICT responses to onFileSaveConflict so the user can reload or force-overwrite.
+   */
   const saveCloudFile = useCallback(
-    async (file: CloudFile) => {
+    async (
+      file: CloudFile,
+      options?: { ignoreRevision?: boolean; expectedRevisionOverride?: string }
+    ) => {
       const client = clientRef.current;
       if (!client) {
         logMessageRef.current(
@@ -1034,18 +1133,35 @@ export function useExtensionBridge({
         return;
       }
 
+      const isBinary = Boolean(file.isBinary);
+      let contentToSend = file.content || '';
+      if (isBinary && !contentToSend && file.binaryUrl?.startsWith('data:')) {
+        const commaIdx = file.binaryUrl.indexOf(',');
+        if (commaIdx >= 0) {
+          contentToSend = file.binaryUrl.slice(commaIdx + 1);
+        }
+      }
+
+      const encoding: 'utf-8' | 'base64' = isBinary ? 'base64' : 'utf-8';
+      const maxBytes =
+        handshakeInfo?.capabilities?.maxPayloadBytes ?? H2_DEFAULT_MAX_PAYLOAD_BYTES;
+      const estimatedBytes = estimatePayloadBytes(contentToSend, encoding);
+      if (estimatedBytes > maxBytes) {
+        const reason = `File "${file.name}" (${formatFileSize(estimatedBytes)}) exceeds the bridge payload limit of ${formatFileSize(maxBytes)}.`;
+        logMessageRef.current('event', 'H2_PAYLOAD_TOO_LARGE', { path: file.path, estimatedBytes, maxBytes }, 'error');
+        onFileSaveErrorRef.current?.(file.id, reason);
+        return;
+      }
+
+      const supportsExpectedRevision = handshakeInfo?.capabilities?.expectedRevision !== false;
+      const expectedRevision =
+        !options?.ignoreRevision && supportsExpectedRevision
+          ? options?.expectedRevisionOverride ?? file.revision
+          : undefined;
+
       savingIdsRef.current.add(file.id);
       setIsSaving(true);
       try {
-        const isBinary = Boolean(file.isBinary);
-        let contentToSend = file.content || '';
-        if (isBinary && !contentToSend && file.binaryUrl?.startsWith('data:')) {
-          const commaIdx = file.binaryUrl.indexOf(',');
-          if (commaIdx >= 0) {
-            contentToSend = file.binaryUrl.slice(commaIdx + 1);
-          }
-        }
-
         const res = await client.saveFile({
           provider: file.cloudProvider,
           driveRoot: Boolean(file.driveRoot ?? handshakeInfo?.driveRootActive),
@@ -1053,12 +1169,35 @@ export function useExtensionBridge({
           fileId: file.cloudFileId,
           mimeType: file.mimeType || inferMimeType(file.name),
           contentType: isBinary ? 'binary' : 'text',
-          encoding: isBinary ? 'base64' : 'utf-8',
+          encoding,
           content: contentToSend,
+          expectedRevision,
         });
 
         onFileSaveConfirmedRef.current?.(file.id, res, contentToSend);
       } catch (err: any) {
+        if (err instanceof H2BridgeError && err.reasonCode === 'CONFLICT') {
+          onFileSaveConflictRef.current?.({
+            localId: file.id,
+            relativePath: file.path,
+            provider: file.cloudProvider,
+            currentRevision: err.currentRevision,
+            exists: err.exists,
+            modifiedMs: err.modifiedMs,
+            sizeBytes: err.sizeBytes,
+            fileId: err.fileId,
+            error: err.message || 'File was modified externally on the cloud drive.',
+          });
+          return;
+        }
+        if (err instanceof H2BridgeError && err.reasonCode === 'PAYLOAD_TOO_LARGE') {
+          const limit = err.maxPayloadBytes ?? maxBytes;
+          onFileSaveErrorRef.current?.(
+            file.id,
+            `Save rejected: payload exceeds bridge limit of ${formatFileSize(limit)}.`
+          );
+          return;
+        }
         onFileSaveErrorRef.current?.(file.id, err?.message || 'Save failed');
       } finally {
         savingIdsRef.current.delete(file.id);
@@ -1452,7 +1591,8 @@ export function useExtensionBridge({
   );
 
   /**
-   * Promise-returning Type 5/6 save for File -> Save As... across any connected drive/folder.
+   * Promise-returning Type 5 save for File -> Save As... across any connected drive/folder.
+   * Supports v1.5 expectedRevision (e.g. "NONE" for create-only) and payload size validation.
    */
   const saveAsCloudFile = useCallback(
     async ({
@@ -1464,6 +1604,7 @@ export function useExtensionBridge({
       contentType = 'text',
       encoding = 'utf-8',
       content,
+      expectedRevision,
     }: {
       provider: CloudProvider;
       driveRoot?: boolean;
@@ -1473,6 +1614,7 @@ export function useExtensionBridge({
       contentType?: 'text' | 'binary';
       encoding?: 'utf-8' | 'base64';
       content: string;
+      expectedRevision?: string;
     }) => {
       const client = clientRef.current;
       if (!client || !client.sessionId) {
@@ -1482,6 +1624,17 @@ export function useExtensionBridge({
         throw new H2BridgeError(
           'Workspace is in read-only mode (saving disabled by extension policy)',
           'READ_ONLY'
+        );
+      }
+
+      const maxBytes =
+        handshakeInfo?.capabilities?.maxPayloadBytes ?? H2_DEFAULT_MAX_PAYLOAD_BYTES;
+      const estimatedBytes = estimatePayloadBytes(content, encoding);
+      if (estimatedBytes > maxBytes) {
+        throw new H2BridgeError(
+          `File (${formatFileSize(estimatedBytes)}) exceeds the bridge payload limit of ${formatFileSize(maxBytes)}.`,
+          'PAYLOAD_TOO_LARGE',
+          { maxPayloadBytes: maxBytes, sizeBytes: estimatedBytes }
         );
       }
 
@@ -1496,6 +1649,7 @@ export function useExtensionBridge({
           contentType,
           encoding,
           content,
+          expectedRevision,
         });
       } finally {
         setIsSaving(savingIdsRef.current.size > 0);
@@ -1505,7 +1659,7 @@ export function useExtensionBridge({
   );
 
   /**
-   * Promise-returning Type 9/10 folder creation for modal pickers (e.g. Save As... -> New Folder).
+   * Promise-returning Type 7 folder creation for modal pickers (e.g. Save As... -> New Folder).
    */
   const createRawCloudFolder = useCallback(
     async ({
@@ -1549,6 +1703,278 @@ export function useExtensionBridge({
     [handshakeInfo]
   );
 
+  /** Type 3 (NEW IN v1.5): Lightweight metadata + revision stat without downloading bytes */
+  const statCloudFile = useCallback(
+    async ({
+      provider,
+      driveRoot,
+      relativePath,
+      fileId,
+    }: {
+      provider?: CloudProvider;
+      driveRoot?: boolean;
+      relativePath: string;
+      fileId?: string;
+    }): Promise<H2StatFileRes> => {
+      const client = clientRef.current;
+      if (!client || !client.sessionId) {
+        throw new H2BridgeError('Extension bridge is not connected', 'NOT_CONNECTED');
+      }
+      return client.statFile({
+        provider,
+        driveRoot: Boolean(driveRoot ?? handshakeInfo?.driveRootActive),
+        relativePath,
+        fileId,
+      });
+    },
+    [handshakeInfo?.driveRootActive]
+  );
+
+  /** Type 4 Binary Helper (v1.5): Fetch binary file (e.g. SQLite DB) as Base64 -> Uint8Array */
+  const readBinaryCloudFile = useCallback(
+    async ({
+      provider,
+      driveRoot,
+      relativePath,
+      fileId,
+    }: {
+      provider?: CloudProvider;
+      driveRoot?: boolean;
+      relativePath: string;
+      fileId?: string;
+    }) => {
+      const client = clientRef.current;
+      if (!client || !client.sessionId) {
+        throw new H2BridgeError('Extension bridge is not connected', 'NOT_CONNECTED');
+      }
+      return client.readBinaryFile({
+        provider,
+        driveRoot: Boolean(driveRoot ?? handshakeInfo?.driveRootActive),
+        relativePath,
+        fileId,
+      });
+    },
+    [handshakeInfo?.driveRootActive]
+  );
+
+  /** Type 5 Binary Helper (v1.5): Save Uint8Array bytes as Base64 with optional expectedRevision */
+  const saveBinaryCloudFile = useCallback(
+    async ({
+      provider,
+      driveRoot,
+      relativePath,
+      fileId,
+      mimeType,
+      bytes,
+      expectedRevision,
+    }: {
+      provider?: CloudProvider;
+      driveRoot?: boolean;
+      relativePath: string;
+      fileId?: string;
+      mimeType?: string;
+      bytes: Uint8Array;
+      expectedRevision?: string;
+    }): Promise<H2SaveFileRes> => {
+      const client = clientRef.current;
+      if (!client || !client.sessionId) {
+        throw new H2BridgeError('Extension bridge is not connected', 'NOT_CONNECTED');
+      }
+      if (handshakeInfo?.accessMode === 'readonly' || handshakeInfo?.capabilities?.save === false) {
+        throw new H2BridgeError(
+          'Workspace is in read-only mode (saving disabled by extension policy)',
+          'READ_ONLY'
+        );
+      }
+      const maxBytes =
+        handshakeInfo?.capabilities?.maxPayloadBytes ?? H2_DEFAULT_MAX_PAYLOAD_BYTES;
+      if (bytes.byteLength > maxBytes) {
+        throw new H2BridgeError(
+          `Binary payload (${formatFileSize(bytes.byteLength)}) exceeds bridge limit of ${formatFileSize(maxBytes)}.`,
+          'PAYLOAD_TOO_LARGE',
+          { maxPayloadBytes: maxBytes, sizeBytes: bytes.byteLength }
+        );
+      }
+      return client.saveBinaryFile({
+        provider,
+        driveRoot: Boolean(driveRoot ?? handshakeInfo?.driveRootActive),
+        relativePath,
+        fileId,
+        mimeType: mimeType || inferMimeType(relativePath),
+        bytes,
+        expectedRevision,
+      });
+    },
+    [handshakeInfo]
+  );
+
+  /** Type 11a/11b (NEW IN v1.5): Subscribe to live change events for a single cloud file */
+  const observeCloudFile = useCallback(
+    async ({
+      provider,
+      driveRoot,
+      relativePath,
+      fileId,
+      pollIntervalMs,
+      debounceMs,
+    }: {
+      provider?: CloudProvider;
+      driveRoot?: boolean;
+      relativePath: string;
+      fileId?: string;
+      pollIntervalMs?: number;
+      debounceMs?: number;
+    }): Promise<H2ObserveFileRes | null> => {
+      const client = clientRef.current;
+      if (!client || !client.sessionId) return null;
+      if (handshakeInfo?.capabilities?.observeFiles === false) return null;
+
+      const effectiveDriveRoot = Boolean(driveRoot ?? handshakeInfo?.driveRootActive);
+      try {
+        const res = await client.observeFile({
+          provider,
+          driveRoot: effectiveDriveRoot,
+          relativePath,
+          fileId,
+          pollIntervalMs,
+          debounceMs,
+        });
+        if (res.success && res.observationId) {
+          setActiveObservations(prev => {
+            const filtered = prev.filter(o => o.observationId !== res.observationId);
+            return [
+              ...filtered,
+              {
+                observationId: res.observationId,
+                targetType: 'file',
+                provider: res.provider || provider || 'cloud',
+                relativePath: res.relativePath || relativePath,
+                driveRoot: effectiveDriveRoot,
+                fileId: res.fileId ?? fileId,
+                watchQuality: res.watchQuality,
+                pollIntervalMs: res.pollIntervalMs,
+                debounceMs: res.debounceMs,
+                startedAt: new Date().toLocaleTimeString(),
+              },
+            ];
+          });
+        }
+        return res;
+      } catch (err: any) {
+        logMessageRef.current(
+          'event',
+          'H2_OBSERVE_FILE_ERROR',
+          { provider, relativePath, error: err?.message || 'Failed to observe file' },
+          'error',
+          undefined,
+          client.sessionId
+        );
+        return null;
+      }
+    },
+    [handshakeInfo?.driveRootActive, handshakeInfo?.capabilities?.observeFiles]
+  );
+
+  /** Type 12a/12b (NEW IN v1.5): Subscribe to live change events for a cloud folder */
+  const observeCloudFolder = useCallback(
+    async ({
+      provider,
+      driveRoot,
+      relativePath = '',
+      folderId,
+      recursive = false,
+      pollIntervalMs,
+      debounceMs,
+    }: {
+      provider?: CloudProvider;
+      driveRoot?: boolean;
+      relativePath?: string;
+      folderId?: string;
+      recursive?: boolean;
+      pollIntervalMs?: number;
+      debounceMs?: number;
+    }): Promise<H2ObserveFolderRes | null> => {
+      const client = clientRef.current;
+      if (!client || !client.sessionId) return null;
+      if (handshakeInfo?.capabilities?.observeFolders === false) return null;
+
+      const effectiveDriveRoot = Boolean(driveRoot ?? handshakeInfo?.driveRootActive);
+      try {
+        const res = await client.observeFolder({
+          provider,
+          driveRoot: effectiveDriveRoot,
+          relativePath,
+          folderId,
+          recursive,
+          pollIntervalMs,
+          debounceMs,
+        });
+        if (res.success && res.observationId) {
+          setActiveObservations(prev => {
+            const filtered = prev.filter(o => o.observationId !== res.observationId);
+            return [
+              ...filtered,
+              {
+                observationId: res.observationId,
+                targetType: 'folder',
+                provider: res.provider || provider || 'cloud',
+                relativePath: res.relativePath ?? relativePath,
+                driveRoot: effectiveDriveRoot,
+                folderId: res.folderId ?? folderId,
+                recursive: res.recursive ?? recursive,
+                watchQuality: res.watchQuality,
+                pollIntervalMs: res.pollIntervalMs,
+                debounceMs: res.debounceMs,
+                startedAt: new Date().toLocaleTimeString(),
+              },
+            ];
+          });
+        }
+        return res;
+      } catch (err: any) {
+        logMessageRef.current(
+          'event',
+          'H2_OBSERVE_FOLDER_ERROR',
+          { provider, relativePath, error: err?.message || 'Failed to observe folder' },
+          'error',
+          undefined,
+          client.sessionId
+        );
+        return null;
+      }
+    },
+    [handshakeInfo?.driveRootActive, handshakeInfo?.capabilities?.observeFolders]
+  );
+
+  /** Type 13a/13b (NEW IN v1.5): Stop one observation by ID or all observations for this session */
+  const unobserveCloud = useCallback(
+    async (
+      observationIdOrOptions: string | { observationId?: string; all?: boolean } = { all: true }
+    ): Promise<H2UnobserveRes | null> => {
+      const targetId =
+        typeof observationIdOrOptions === 'string'
+          ? observationIdOrOptions
+          : observationIdOrOptions.observationId;
+      const clearAll =
+        typeof observationIdOrOptions !== 'string' && Boolean(observationIdOrOptions.all);
+
+      setActiveObservations(prev => {
+        if (clearAll || !targetId) return [];
+        return prev.filter(o => o.observationId !== targetId);
+      });
+
+      const client = clientRef.current;
+      if (!client || !client.sessionId) return null;
+
+      try {
+        return await client.unobserve(observationIdOrOptions);
+      } catch {
+        return null;
+      }
+    },
+    []
+  );
+
   return {
     sessionId,
     extensionStatus,
@@ -1556,19 +1982,26 @@ export function useExtensionBridge({
     connectionError,
     connectionReasonCode,
     messagesLog,
+    activeObservations,
     isSaving,
     startBridge,
     stopBridge,
     requestWorkspaceTree,
     switchDriveRoot,
     expandFolder,
+    statCloudFile,
     readCloudFile,
+    readBinaryCloudFile,
     readMultipleCloudFiles,
     saveCloudFile,
+    saveBinaryCloudFile,
     saveAllCloudFiles,
     deleteCloudItem,
     createCloudFolder,
     moveCloudItem,
+    observeCloudFile,
+    observeCloudFolder,
+    unobserveCloud,
     listDriveEntries,
     readRawCloudFile,
     saveRawCloudFile,

@@ -1,11 +1,13 @@
 /**
  * Main Application Entry & Workspace Orchestrator for FreshFood Rocks - Monarch IDE.
  * Coordinates file state, open editor tabs, Monaco editor preferences, and
- * Clockie H2 Bridge Protocol v1.3 (H2_CLOUD_BRIDGE) communication:
+ * Clockie H2 Bridge Protocol v1.5 (H2_CLOUD_BRIDGE) communication:
  * - Zero-URL session binding via per-tab window.sessionStorage
  * - Unified H2_CONNECT_REQ/RES startup (launchedScope & direct modes)
  * - Depth-limited multi-drive & driveRoot switching + lazy folder expansion
- * - Lazy / concurrent file reads, read-only capability guards, and clean disconnect
+ * - Lightweight stat, lazy/concurrent text & binary Base64 reads (32 MB guard)
+ * - Optimistic concurrency via normalized revision / expectedRevision with inline conflict resolution
+ * - Real-time file & folder observation (H2_OBSERVE_FILE/FOLDER, H2_FILE_CHANGED_EVENT/H2_FOLDER_CHANGED_EVENT)
  *
  * Official Documentation:
  * - React: https://react.dev/reference/react
@@ -39,8 +41,14 @@ import {
   H2DeleteFolderRes,
   H2MoveFileRes,
   H2MoveFolderRes,
+  H2FileChangedEvent,
+  H2FolderChangedEvent,
 } from './utils/h2BridgeClient';
-import { useExtensionBridge, H2MoveErrorInfo } from './hooks/useExtensionBridge';
+import {
+  useExtensionBridge,
+  H2MoveErrorInfo,
+  H2SaveConflictInfo,
+} from './hooks/useExtensionBridge';
 import { useDynamicFavicon } from './hooks/useDynamicFavicon';
 import { useIdeSettings } from './hooks/useIdeSettings';
 import { MenuBar } from './components/MenuBar';
@@ -117,7 +125,16 @@ export default function App() {
   const [moveConflict, setMoveConflict] = useState<SidebarMoveConflict | null>(null);
 
   const readCloudFileRef = useRef<((file: CloudFile) => Promise<void>) | null>(null);
+  const statCloudFileRef = useRef<
+    ((params: {
+      provider?: CloudProvider;
+      driveRoot?: boolean;
+      relativePath: string;
+      fileId?: string;
+    }) => Promise<any>) | null
+  >(null);
   const filesRef = useRef<CloudFile[]>(files);
+  const openTabsRef = useRef<OpenTab[]>(openTabs);
   const knownBridgeDrivesRef = useRef<string[]>(settings.knownBridgeDrives);
   const settingsRef = useRef(settings);
   const handleNewFileRef = useRef<() => void>(() => {});
@@ -129,6 +146,10 @@ export default function App() {
   useEffect(() => {
     filesRef.current = files;
   }, [files]);
+
+  useEffect(() => {
+    openTabsRef.current = openTabs;
+  }, [openTabs]);
 
   useEffect(() => {
     knownBridgeDrivesRef.current = settings.knownBridgeDrives;
@@ -192,6 +213,7 @@ export default function App() {
       newPath,
       updatedId,
       updatedParentId,
+      updatedRevision,
     }: {
       itemType: 'file' | 'folder';
       provider: CloudProvider;
@@ -199,6 +221,7 @@ export default function App() {
       newPath: string;
       updatedId?: string;
       updatedParentId?: string;
+      updatedRevision?: string;
     }) => {
       const cleanOld = oldPath.replace(/^\/+|\/+$/g, '');
       const cleanNew = newPath.replace(/^\/+|\/+$/g, '');
@@ -228,6 +251,7 @@ export default function App() {
                 parentRelativePath: newParentPath,
                 cloudFileId: updatedId ?? item.cloudFileId,
                 parentId: updatedParentId ?? item.parentId,
+                revision: updatedRevision ?? item.revision,
                 lastModified: new Date().toLocaleTimeString(),
               });
             } else if (!item.isDirectory && item.path === cleanNew) {
@@ -304,7 +328,7 @@ export default function App() {
     [updateSettings]
   );
 
-  // Clockie H2 Bridge Protocol v1.4 (H2_CLOUD_BRIDGE) hook
+  // Clockie H2 Bridge Protocol v1.5 (H2_CLOUD_BRIDGE) hook
   const {
     sessionId,
     extensionStatus,
@@ -312,18 +336,22 @@ export default function App() {
     connectionError,
     connectionReasonCode,
     messagesLog,
+    activeObservations,
     isSaving,
     startBridge,
     stopBridge,
     requestWorkspaceTree,
     switchDriveRoot,
     expandFolder,
+    statCloudFile,
     readCloudFile,
     saveCloudFile,
     saveAllCloudFiles,
     deleteCloudItem,
     createCloudFolder,
     moveCloudItem,
+    observeCloudFile,
+    unobserveCloud,
     listDriveEntries,
     readRawCloudFile,
     saveRawCloudFile,
@@ -616,6 +644,8 @@ export default function App() {
               path: res.relativePath || f.path,
               name: res.filename || f.name,
               mimeType: res.filename ? inferMimeType(res.filename) : f.mimeType,
+              revision: res.revision ?? f.revision,
+              externalChange: null,
               size: res.sizeBytes ?? f.size,
               modifiedMs: res.modifiedMs ?? f.modifiedMs,
               lastModified: res.modifiedMs
@@ -661,6 +691,206 @@ export default function App() {
     onFileSaveError: (localId, error) => {
       pendingSaveThenCloseIdsRef.current.delete(localId);
       notify(`Save error: ${error}`);
+    },
+
+    onFileSaveConflict: (info: H2SaveConflictInfo) => {
+      pendingSaveThenCloseIdsRef.current.delete(info.localId);
+      setFiles(prev =>
+        prev.map(f =>
+          f.id === info.localId
+            ? {
+                ...f,
+                externalChange: {
+                  eventType: 'conflict',
+                  currentRevision: info.currentRevision,
+                  modifiedMs: info.modifiedMs,
+                  sizeBytes: info.sizeBytes,
+                  message:
+                    'Another session or device modified this file since you opened it. Reload the cloud version, overwrite it, or Save As a copy.',
+                },
+              }
+            : f
+        )
+      );
+      notify(`Save conflict on ${info.relativePath} — choose Reload, Overwrite, or Save As Copy.`);
+    },
+
+    onFileChangedEvent: (event: H2FileChangedEvent, { isSelfOrigin }) => {
+      // Echo suppression: skip our own session's edits unless resync_required is emitted
+      if (isSelfOrigin && event.eventType !== 'resync_required') {
+        return;
+      }
+
+      const cleanEventPath = (event.relativePath || '').replace(/^\/+|\/+$/g, '');
+      const matchedFile = filesRef.current.find(
+        f =>
+          !f.isDirectory &&
+          !f.isUntitled &&
+          (!event.provider || !f.cloudProvider || f.cloudProvider === event.provider) &&
+          (f.path === cleanEventPath || (Boolean(event.fileId) && f.cloudFileId === event.fileId))
+      );
+
+      if (event.eventType === 'watch_error') {
+        notify(`Live watch warning (${cleanEventPath}): ${event.error || 'Watcher interrupted'}`);
+        return;
+      }
+
+      if (!matchedFile) return;
+
+      if (event.eventType === 'resync_required') {
+        // Re-stat lightweight metadata to determine whether the file actually changed or vanished
+        void statCloudFileRef.current?.({
+          provider: matchedFile.cloudProvider,
+          driveRoot: matchedFile.driveRoot,
+          relativePath: matchedFile.path,
+          fileId: matchedFile.cloudFileId,
+        })
+          .then(stat => {
+            if (!stat) return;
+            if (!stat.exists) {
+              setFiles(prev =>
+                prev.map(f =>
+                  f.id === matchedFile.id
+                    ? {
+                        ...f,
+                        externalChange: {
+                          eventType: 'deleted',
+                          message:
+                            'This file no longer exists on the cloud drive. Re-save it to recreate it or Save As elsewhere.',
+                        },
+                      }
+                    : f
+                )
+              );
+              notify(`File "${matchedFile.name}" was deleted externally.`);
+            } else if (stat.revision && stat.revision !== matchedFile.revision) {
+              const latestRecord = filesRef.current.find(f => f.id === matchedFile.id);
+              if (latestRecord && !latestRecord.isDirty) {
+                readCloudFileRef.current?.(latestRecord);
+                notify(`Resynced "${latestRecord.name}" from ${latestRecord.cloudProvider}`);
+              } else if (latestRecord) {
+                setFiles(prev =>
+                  prev.map(f =>
+                    f.id === latestRecord.id
+                      ? {
+                          ...f,
+                          externalChange: {
+                            eventType: 'modified',
+                            currentRevision: stat.revision,
+                            modifiedMs: stat.modifiedMs,
+                            sizeBytes: stat.sizeBytes,
+                            message:
+                              'File changed on cloud while you have unsaved edits. Reload from Cloud or Overwrite Cloud.',
+                          },
+                        }
+                      : f
+                  )
+                );
+              }
+            }
+          })
+          .catch(() => {
+            // Best-effort resync stat
+          });
+        return;
+      }
+
+      if (event.eventType === 'modified' || event.eventType === 'created') {
+        if (event.revision && matchedFile.revision && event.revision === matchedFile.revision) {
+          return;
+        }
+        if (!matchedFile.isDirty) {
+          // Clean local buffer: silently reload fresh cloud content
+          setFiles(prev =>
+            prev.map(f =>
+              f.id === matchedFile.id
+                ? { ...f, isLoadingContent: true, loadError: undefined, externalChange: null }
+                : f
+            )
+          );
+          readCloudFileRef.current?.(matchedFile);
+          notify(`Reloaded "${matchedFile.name}" after external cloud update`);
+        } else {
+          // Dirty local buffer: never discard user edits — display inline banner
+          setFiles(prev =>
+            prev.map(f =>
+              f.id === matchedFile.id
+                ? {
+                    ...f,
+                    externalChange: {
+                      eventType: 'modified',
+                      currentRevision: event.revision,
+                      modifiedMs: event.modifiedMs,
+                      sizeBytes: event.sizeBytes,
+                      originClientName: event.originClientName,
+                      message:
+                        'This file was updated on the cloud while you have unsaved local edits.',
+                    },
+                  }
+                : f
+            )
+          );
+          notify(`External update detected for "${matchedFile.name}" (unsaved edits preserved)`);
+        }
+        return;
+      }
+
+      if (event.eventType === 'deleted') {
+        const isOpen = openTabsRef.current.some(t => t.fileId === matchedFile.id);
+        if (isOpen || matchedFile.isDirty) {
+          setFiles(prev =>
+            prev.map(f =>
+              f.id === matchedFile.id
+                ? {
+                    ...f,
+                    externalChange: {
+                      eventType: 'deleted',
+                      originClientName: event.originClientName,
+                      message:
+                        'This file was deleted or moved to trash externally. You can re-save it to cloud or Save As a copy.',
+                    },
+                  }
+                : f
+            )
+          );
+          notify(`"${matchedFile.name}" was deleted externally`);
+        } else {
+          setFiles(prev => prev.filter(f => f.id !== matchedFile.id));
+        }
+        return;
+      }
+
+      if ((event.eventType === 'moved' || event.eventType === 'renamed') && event.newRelativePath) {
+        applyLocalMove({
+          itemType: 'file',
+          provider: event.provider || matchedFile.cloudProvider,
+          oldPath: matchedFile.path,
+          newPath: event.newRelativePath,
+          updatedId: event.fileId,
+          updatedRevision: event.revision,
+        });
+        notify(`"${matchedFile.name}" moved externally -> ${event.newRelativePath}`);
+      }
+    },
+
+    onFolderChangedEvent: (event: H2FolderChangedEvent, { isSelfOrigin }) => {
+      if (isSelfOrigin && event.eventType !== 'resync_required') {
+        return;
+      }
+      if (event.eventType === 'watch_error') {
+        notify(`Folder watch warning (${event.watchedRelativePath || '/'}): ${event.error || 'Interrupted'}`);
+        return;
+      }
+      if (
+        event.eventType === 'created' ||
+        event.eventType === 'deleted' ||
+        event.eventType === 'moved' ||
+        event.eventType === 'renamed'
+      ) {
+        notify(
+          `Cloud folder update (${event.provider}): ${event.eventType} ${event.relativePath || event.watchedRelativePath}`
+        );
+      }
     },
 
     onItemDeleted: (itemType, relativePath, res: H2DeleteFileRes | H2DeleteFolderRes) => {
@@ -769,6 +999,8 @@ export default function App() {
           ? (res as H2MoveFolderRes).folderId
           : (res as H2MoveFileRes).fileId;
       const updatedParentId = res.parentFolderId;
+      const updatedRevision =
+        itemType === 'file' ? (res as H2MoveFileRes).revision : undefined;
       applyLocalMove({
         itemType,
         provider,
@@ -776,6 +1008,7 @@ export default function App() {
         newPath: newRelativePath,
         updatedId,
         updatedParentId,
+        updatedRevision,
       });
       setMoveConflict(null);
       notify(`Moved ${oldRelativePath} -> ${newRelativePath}`);
@@ -812,10 +1045,14 @@ export default function App() {
     readCloudFileRef.current = readCloudFile;
   }, [readCloudFile]);
 
+  useEffect(() => {
+    statCloudFileRef.current = statCloudFile;
+  }, [statCloudFile]);
+
   // Keep the browser tab favicon black when disconnected/connecting and deep red when connected
   useDynamicFavicon(extensionStatus === 'connected');
 
-  // Derived v1.4 permission / capability flags
+  // Derived v1.5 permission / capability flags
   const isReadOnly = extensionStatus === 'connected' && handshakeInfo?.accessMode === 'readonly';
   const canSave = !isReadOnly && (extensionStatus !== 'connected' || handshakeInfo?.capabilities?.save !== false);
   const canCreateFiles = !isReadOnly && (extensionStatus !== 'connected' || handshakeInfo?.capabilities?.createFiles !== false);
@@ -857,6 +1094,75 @@ export default function App() {
     () => files.filter(f => !f.isDirectory && f.isDirty).length,
     [files]
   );
+
+  // v1.5 Real-Time Observation: automatically observe the currently active cloud file
+  // and cleanly unobserve when switching tabs, closing files, or disconnecting.
+  const activeObserveTarget = useMemo(() => {
+    if (
+      extensionStatus !== 'connected' ||
+      handshakeInfo?.capabilities?.observeFiles === false ||
+      !activeFile ||
+      activeFile.isDirectory ||
+      activeFile.isUntitled ||
+      !activeFile.path ||
+      !activeFile.cloudProvider ||
+      activeFile.cloudProvider === 'Standalone' ||
+      activeFile.cloudProvider === 'Local Scratchpad'
+    ) {
+      return null;
+    }
+    return {
+      provider: activeFile.cloudProvider,
+      driveRoot: Boolean(activeFile.driveRoot ?? handshakeInfo?.driveRootActive),
+      relativePath: activeFile.path,
+      fileId: activeFile.cloudFileId,
+    };
+  }, [
+    extensionStatus,
+    handshakeInfo?.capabilities?.observeFiles,
+    handshakeInfo?.driveRootActive,
+    activeFile?.id,
+    activeFile?.isDirectory,
+    activeFile?.isUntitled,
+    activeFile?.path,
+    activeFile?.cloudProvider,
+    activeFile?.driveRoot,
+    activeFile?.cloudFileId,
+  ]);
+
+  useEffect(() => {
+    if (!activeObserveTarget) return;
+    let cancelled = false;
+    let currentObsId: string | null = null;
+
+    void observeCloudFile({
+      provider: activeObserveTarget.provider,
+      driveRoot: activeObserveTarget.driveRoot,
+      relativePath: activeObserveTarget.relativePath,
+      fileId: activeObserveTarget.fileId,
+    }).then(res => {
+      if (!res?.observationId) return;
+      if (cancelled) {
+        void unobserveCloud(res.observationId);
+      } else {
+        currentObsId = res.observationId;
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      if (currentObsId) {
+        void unobserveCloud(currentObsId);
+      }
+    };
+  }, [
+    activeObserveTarget?.provider,
+    activeObserveTarget?.driveRoot,
+    activeObserveTarget?.relativePath,
+    activeObserveTarget?.fileId,
+    observeCloudFile,
+    unobserveCloud,
+  ]);
 
   // Sync persisted sidebar width into CSS custom property without inline JSX styles
   useEffect(() => {
@@ -1041,12 +1347,51 @@ export default function App() {
   const handleRetryLoadFile = useCallback(
     (file: CloudFile, encodingOverride?: 'utf-8' | 'base64') => {
       setFiles(prev =>
-        prev.map(f => (f.id === file.id ? { ...f, isLoadingContent: true, loadError: undefined } : f))
+        prev.map(f =>
+          f.id === file.id
+            ? { ...f, isLoadingContent: true, loadError: undefined, externalChange: null }
+            : f
+        )
       );
       readCloudFile(file, encodingOverride);
     },
     [readCloudFile]
   );
+
+  // v1.5 Conflict / External Change resolution: discard local edits & reload cloud copy
+  const handleReloadFromCloud = useCallback(
+    (file: CloudFile) => {
+      setFiles(prev =>
+        prev.map(f =>
+          f.id === file.id
+            ? { ...f, isLoadingContent: true, loadError: undefined, externalChange: null, isDirty: false }
+            : f
+        )
+      );
+      readCloudFile(file);
+    },
+    [readCloudFile]
+  );
+
+  // v1.5 Conflict / External Change resolution: force-save local buffer without expectedRevision check
+  const handleForceOverwriteCloud = useCallback(
+    (file: CloudFile) => {
+      const latestRecord = filesRef.current.find(f => f.id === file.id) || file;
+      const freshContent = latestContentByIdRef.current[latestRecord.id] ?? latestRecord.content;
+      setFiles(prev =>
+        prev.map(f => (f.id === latestRecord.id ? { ...f, externalChange: null } : f))
+      );
+      saveCloudFile({ ...latestRecord, content: freshContent }, { ignoreRevision: true });
+    },
+    [saveCloudFile]
+  );
+
+  // v1.5 Conflict / External Change resolution: dismiss banner while keeping current local buffer
+  const handleDismissExternalChange = useCallback((fileId: string) => {
+    setFiles(prev =>
+      prev.map(f => (f.id === fileId ? { ...f, externalChange: null } : f))
+    );
+  }, []);
 
   // Immediately close the given tab IDs, cleaning up untitled scratchpads & discarded cloud edits
   const executeCloseTabs = useCallback(
@@ -1376,6 +1721,7 @@ export default function App() {
       driveRoot,
       relativePath,
       existingFileId,
+      isOverwrite,
     }: SaveAsConfirmParams): Promise<boolean> => {
       const freshContent = latestContentByIdRef.current[sourceFile.id] ?? sourceFile.content;
       const isBinary = Boolean(sourceFile.isBinary);
@@ -1387,6 +1733,12 @@ export default function App() {
         }
       }
 
+      // v1.5 create-only clash guard: send expectedRevision: "NONE" when creating a brand-new path
+      const expectedRevision =
+        !isOverwrite && handshakeInfo?.capabilities?.expectedRevision !== false
+          ? 'NONE'
+          : undefined;
+
       const res = await saveAsCloudFile({
         provider,
         driveRoot,
@@ -1396,6 +1748,7 @@ export default function App() {
         contentType: isBinary ? 'binary' : 'text',
         encoding: isBinary ? 'base64' : 'utf-8',
         content: contentToSend,
+        expectedRevision,
       });
 
       const resolvedProvider = res.provider || provider;
@@ -1432,6 +1785,8 @@ export default function App() {
                   path: resolvedPath,
                   mimeType: resolvedMime,
                   content: freshContent,
+                  revision: res.revision ?? f.revision,
+                  externalChange: null,
                   size: res.sizeBytes ?? f.size,
                   modifiedMs: res.modifiedMs ?? Date.now(),
                   lastModified: timeLabel,
@@ -1495,6 +1850,8 @@ export default function App() {
                     path: resolvedPath,
                     mimeType: resolvedMime,
                     content: freshContent,
+                    revision: res.revision ?? f.revision,
+                    externalChange: null,
                     contentLoaded: true,
                     externalVersion: (f.externalVersion ?? 0) + 1,
                     size: res.sizeBytes ?? f.size,
@@ -1514,6 +1871,8 @@ export default function App() {
                 name: resolvedName,
                 path: resolvedPath,
                 content: freshContent,
+                revision: res.revision,
+                externalChange: null,
                 externalVersion: 1,
                 contentLoaded: true,
                 driveRoot,
@@ -1557,7 +1916,13 @@ export default function App() {
       notify(`Saved copy as ${resolvedPath} (${resolvedProvider})`);
       return true;
     },
-    [saveAsCloudFile, ensureFolderNodesInTree, executeCloseTabs, notify]
+    [
+      handshakeInfo?.capabilities?.expectedRevision,
+      saveAsCloudFile,
+      ensureFolderNodesInTree,
+      executeCloseTabs,
+      notify,
+    ]
   );
 
   // Local download fallback inside SaveAsModal when offline or read-only
@@ -2764,6 +3129,10 @@ export default function App() {
                     connectionError={connectionError}
                     connectionReasonCode={connectionReasonCode}
                     messagesLog={messagesLog}
+                    activeObservations={activeObservations}
+                    onUnobserve={id => {
+                      void unobserveCloud(id);
+                    }}
                     onConnectBridge={() => startBridge()}
                     onStopBridge={stopBridge}
                     onClearLogs={clearLogs}
@@ -2812,6 +3181,9 @@ export default function App() {
                 onSaveAsFile={handleOpenSaveAs}
                 onNewFile={handleNewFile}
                 onRetryLoadFile={handleRetryLoadFile}
+                onReloadFromCloud={handleReloadFromCloud}
+                onOverwriteCloud={handleForceOverwriteCloud}
+                onDismissExternalChange={handleDismissExternalChange}
                 onCursorChange={handleCursorChange}
                 onOpenQuickOpen={openQuickOpen}
                 onOpenCommandPalette={openCommandPalette}

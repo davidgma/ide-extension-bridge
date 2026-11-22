@@ -34,7 +34,7 @@ import {
 import { CloudFile, CloudProvider, SelectedExplorerFolder } from '../types/ide';
 import { getMonacoLanguage } from '../utils/fileSystem';
 import { DriveEntriesResult } from './CloudFolderPickerModal';
-import { H2CreateFolderRes, H2FolderMetadata } from '../utils/h2BridgeClient';
+import { H2BridgeError, H2CreateFolderRes, H2FolderMetadata } from '../utils/h2BridgeClient';
 
 interface BreadcrumbSegment {
   label: string;
@@ -415,7 +415,20 @@ export const SaveAsModal: React.FC<SaveAsModalProps> = ({
         onClose();
       }
     } catch (err: any) {
-      setError(err?.message || 'Failed to save file.');
+      // v1.5 create-only clash protection (expectedRevision: "NONE") returns reasonCode: "CONFLICT"
+      if (err instanceof H2BridgeError && err.reasonCode === 'CONFLICT' && !isOverwrite) {
+        const isSameAsSource =
+          !targetFile.isUntitled &&
+          provider === targetFile.cloudProvider &&
+          targetRelativePath === targetFile.path;
+        setOverwritePending({
+          relativePath: targetRelativePath,
+          existingFileId: err.fileId ?? existingFileId ?? (isSameAsSource ? targetFile.cloudFileId : undefined),
+          isSameAsSource,
+        });
+      } else {
+        setError(err?.message || 'Failed to save file.');
+      }
     } finally {
       setIsSaving(false);
     }
