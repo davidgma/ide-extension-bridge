@@ -25,10 +25,14 @@ import {
   BRIDGE_STATUS_TAB_ID,
   BRIDGE_DEBUGGER_TAB_ID,
   PREFERENCES_TAB_ID,
+  SYSTEM_SHORTCUTS_TAB_ID,
+  CUSTOM_SHORTCUTS_TAB_ID,
 } from './types/ide';
 import {
   INITIAL_CLOUD_FILES,
   inferMimeType,
+  isImageFile,
+  isVideoFile,
   isPdfFile,
   isAudioFile,
   isKnownBinaryExtension,
@@ -45,13 +49,20 @@ import {
   H2FolderChangedEvent,
 } from './utils/h2BridgeClient';
 import {
+  buildActiveDispatchTable,
+  formatKeyEventStep,
+  getEffectivePrimaryShortcut,
+  matchesChordSecondStep,
+  ShortcutCommandId,
+} from './utils/shortcuts';
+import {
   useExtensionBridge,
   H2MoveErrorInfo,
   H2SaveConflictInfo,
 } from './hooks/useExtensionBridge';
 import { useDynamicFavicon } from './hooks/useDynamicFavicon';
 import { useIdeSettings } from './hooks/useIdeSettings';
-import { MenuBar } from './components/MenuBar';
+import { MenuBar, EditorMenuAction } from './components/MenuBar';
 import {
   Sidebar,
   SidebarFolderActionSignal,
@@ -59,10 +70,11 @@ import {
   SidebarMoveConflict,
 } from './components/Sidebar';
 import { TabsBar } from './components/TabsBar';
-import { EditorArea } from './components/EditorArea';
+import { EditorArea, EditorActionHandle } from './components/EditorArea';
 import { ExtensionBridgeStatusPage } from './components/ExtensionBridgeStatusPage';
 import { ExtensionDebuggerPage } from './components/ExtensionDebuggerPage';
 import { PreferencesPage } from './components/PreferencesPage';
+import { ShortcutsPage } from './components/ShortcutsPage';
 import { StatusBar } from './components/StatusBar';
 import { CommandPaletteModal, IdeCommand } from './components/CommandPaletteModal';
 import { SearchWorkspaceModal } from './components/SearchWorkspaceModal';
@@ -71,8 +83,15 @@ import { AboutModal } from './components/AboutModal';
 import { PreferencesExportModal } from './components/PreferencesExportModal';
 import { PreferencesImportModal } from './components/PreferencesImportModal';
 import { SaveAsModal, SaveAsConfirmParams } from './components/SaveAsModal';
+import { OpenCloudFileModal, OpenCloudFileSelection } from './components/OpenCloudFileModal';
 import { UnsavedChangesModal, PendingTabCloseRequest } from './components/UnsavedChangesModal';
 import { AlertTriangle, X } from 'lucide-react';
+
+interface ClosedTabSnapshot {
+  tab: OpenTab;
+  fileSnapshot?: CloudFile;
+  originalIndex: number;
+}
 
 export default function App() {
   // State: Workspace files & cloud provider metadata (start empty to avoid flashing demo tabs before Clockie H2 responds)
@@ -113,6 +132,7 @@ export default function App() {
   // State: Modals & Unified Command Palette / Quick Open
   const [isPaletteOpen, setIsPaletteOpen] = useState(false);
   const [paletteInitialMode, setPaletteInitialMode] = useState<'files' | 'commands'>('files');
+  const [isOpenFileModalOpen, setIsOpenFileModalOpen] = useState(false);
   const [isSearchOpen, setIsSearchOpen] = useState(false);
   const [isShortcutsOpen, setIsShortcutsOpen] = useState(false);
   const [isAboutOpen, setIsAboutOpen] = useState(false);
@@ -123,6 +143,11 @@ export default function App() {
   const [editorFocusSignal, setEditorFocusSignal] = useState<{ fileId: string; nonce: number } | null>(null);
   const [statusNotification, setStatusNotification] = useState<string | null>(null);
   const [moveConflict, setMoveConflict] = useState<SidebarMoveConflict | null>(null);
+  const [closedTabsCount, setClosedTabsCount] = useState(0);
+  const [isRecordingShortcut, setIsRecordingShortcut] = useState(false);
+  const [pendingChord, setPendingChord] = useState<{ prefix: string; nextKeys: string[] } | null>(
+    null
+  );
 
   const readCloudFileRef = useRef<((file: CloudFile) => Promise<void>) | null>(null);
   const statCloudFileRef = useRef<
@@ -137,11 +162,15 @@ export default function App() {
   const openTabsRef = useRef<OpenTab[]>(openTabs);
   const knownBridgeDrivesRef = useRef<string[]>(settings.knownBridgeDrives);
   const settingsRef = useRef(settings);
-  const handleNewFileRef = useRef<() => void>(() => {});
+  const handleNewFileRef = useRef<(kind?: 'txt' | 'md') => void>(() => {});
   const pendingShortcutTargetRef = useRef<{ provider: CloudProvider; folderPath: string } | null>(null);
   const untitledCounterRef = useRef<number>(1);
   const latestContentByIdRef = useRef<Record<string, string>>({});
   const pendingSaveThenCloseIdsRef = useRef<Set<string>>(new Set());
+  const closedTabsStackRef = useRef<ClosedTabSnapshot[][]>([]);
+  const editorActionsRef = useRef<EditorActionHandle | null>(null);
+  const pendingChordRef = useRef<{ prefix: string; nextKeys: string[] } | null>(null);
+  const chordTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     filesRef.current = files;
@@ -1233,6 +1262,26 @@ export default function App() {
     [files]
   );
 
+  // True when the active tab is a loaded text/code document editable in Monaco
+  const hasActiveTextEditor = useMemo(() => {
+    if (!activeFile) return false;
+    if (activeTab?.kind && activeTab.kind !== 'file') return false;
+    if (activeFile.isLoadingContent || activeFile.contentLoaded === false) return false;
+    if (
+      activeFile.isBinary ||
+      activeFile.contentType === 'binary' ||
+      activeFile.encoding === 'base64' ||
+      isImageFile(activeFile.name) ||
+      isVideoFile(activeFile.name) ||
+      isAudioFile(activeFile.name, activeFile.mimeType) ||
+      isPdfFile(activeFile.name, activeFile.mimeType) ||
+      isKnownBinaryExtension(activeFile.name)
+    ) {
+      return false;
+    }
+    return true;
+  }, [activeFile, activeTab?.kind]);
+
   // v1.6 Real-Time Observation: automatically observe the currently active cloud file
   // and cleanly unobserve when switching tabs, closing files, or disconnecting.
   const activeObserveTarget = useMemo(() => {
@@ -1398,11 +1447,19 @@ export default function App() {
   }, [openVirtualTab]);
 
   const handleOpenBridgeDebugger = useCallback(() => {
-    openVirtualTab(BRIDGE_DEBUGGER_TAB_ID, 'Extension Bridge Debugger', 'bridge-debugger');
+    openVirtualTab(BRIDGE_DEBUGGER_TAB_ID, 'Bridge Interactions Log', 'bridge-debugger');
   }, [openVirtualTab]);
 
   const handleOpenPreferences = useCallback(() => {
     openVirtualTab(PREFERENCES_TAB_ID, 'Preferences', 'preferences');
+  }, [openVirtualTab]);
+
+  const handleOpenSystemShortcuts = useCallback(() => {
+    openVirtualTab(SYSTEM_SHORTCUTS_TAB_ID, 'System Shortcuts', 'system-shortcuts');
+  }, [openVirtualTab]);
+
+  const handleOpenCustomShortcuts = useCallback(() => {
+    openVirtualTab(CUSTOM_SHORTCUTS_TAB_ID, 'Custom Shortcuts', 'custom-shortcuts');
   }, [openVirtualTab]);
 
   // File selection & lazy H2_READ_FILE_REQ hydration
@@ -1428,13 +1485,15 @@ export default function App() {
     [files, readCloudFile]
   );
 
-  // Select any tab (virtual Bridge/Preferences tabs or workspace file tabs)
+  // Select any tab (virtual Bridge/Preferences/Shortcuts tabs or workspace file tabs)
   const handleSelectTab = useCallback(
     (tabId: string) => {
       if (
         tabId === BRIDGE_STATUS_TAB_ID ||
         tabId === BRIDGE_DEBUGGER_TAB_ID ||
-        tabId === PREFERENCES_TAB_ID
+        tabId === PREFERENCES_TAB_ID ||
+        tabId === SYSTEM_SHORTCUTS_TAB_ID ||
+        tabId === CUSTOM_SHORTCUTS_TAB_ID
       ) {
         setActiveTabId(tabId);
         return;
@@ -1549,11 +1608,201 @@ export default function App() {
     );
   }, []);
 
-  // Immediately close the given tab IDs, cleaning up untitled scratchpads & discarded cloud edits
+  // Open Drive directly from File -> Open Drive menu (ensures Sidebar is visible and switches drive root)
+  const handleOpenDriveFromMenu = useCallback(
+    (drive: CloudProvider) => {
+      const driveLabels: Record<string, string> = {
+        pcloud: 'pCloud',
+        gdrive: 'Google Drive',
+        dropbox: 'Dropbox',
+        local: 'Local',
+      };
+      const label = driveLabels[drive] || drive;
+      updateSettings({ sidebarOpen: true });
+
+      if (extensionStatus !== 'connected') {
+        notify(`Clockie H2 bridge is offline — connect first to open ${label}.`);
+        return;
+      }
+      if (handshakeInfo?.drives && handshakeInfo.drives[drive] && !handshakeInfo.drives[drive].connected) {
+        notify(`${label} is not currently connected in Clockie H2.`);
+        return;
+      }
+      handleSelectDrive(drive);
+    },
+    [updateSettings, extensionStatus, handshakeInfo?.drives, handleSelectDrive, notify]
+  );
+
+  // Open a file chosen in File -> Open... (OpenCloudFileModal) without disturbing open tabs or Explorer drive
+  const handleOpenCloudFileSelection = useCallback(
+    (selection: OpenCloudFileSelection) => {
+      const cleanPath = selection.relativePath.replace(/^\/+|\/+$/g, '');
+      const existing = filesRef.current.find(
+        f =>
+          !f.isDirectory &&
+          !f.isUntitled &&
+          f.cloudProvider === selection.provider &&
+          ((selection.fileId && f.cloudFileId === selection.fileId) || f.path === cleanPath)
+      );
+
+      if (existing) {
+        handleSelectFile(existing.id);
+        return;
+      }
+
+      const belongsToCurrentExplorer =
+        !selectedDrive || selectedDrive === 'all' || selection.provider === selectedDrive;
+      const parentPath = cleanPath.includes('/')
+        ? cleanPath.slice(0, cleanPath.lastIndexOf('/'))
+        : '';
+      const isBin =
+        selection.contentType === 'binary' ||
+        selection.encoding === 'base64' ||
+        isKnownBinaryExtension(selection.name);
+
+      const newFile: CloudFile = {
+        id: selection.fileId
+          ? `${selection.provider}:${String(selection.fileId)}`
+          : `h2-${selection.provider}-${cleanPath}`,
+        cloudFileId: selection.fileId,
+        parentId: selection.parentFolderId,
+        parentRelativePath: parentPath,
+        name: selection.name,
+        path: cleanPath,
+        content: '',
+        contentLoaded: false,
+        isLoadingContent: true,
+        driveRoot: selection.driveRoot,
+        isDirectory: false,
+        hiddenFromExplorer: !belongsToCurrentExplorer,
+        cloudProvider: selection.provider,
+        mimeType: selection.mimeType || inferMimeType(selection.name),
+        contentType: selection.contentType,
+        encoding: selection.encoding,
+        revision: selection.revision,
+        size: selection.sizeBytes,
+        modifiedMs: selection.modifiedMs,
+        lastModified: selection.modifiedMs
+          ? new Date(selection.modifiedMs).toLocaleTimeString()
+          : undefined,
+        isBinary: isBin,
+        isDirty: false,
+      };
+
+      const nextFiles = [...filesRef.current, newFile];
+      filesRef.current = nextFiles;
+      setFiles(nextFiles);
+      setOpenTabs(prev =>
+        prev.some(t => t.fileId === newFile.id)
+          ? prev
+          : [
+              ...prev,
+              { fileId: newFile.id, path: newFile.path, title: newFile.name, previewMode: 'split' },
+            ]
+      );
+      setActiveTabId(newFile.id);
+      readCloudFile(newFile);
+    },
+    [handleSelectFile, selectedDrive, readCloudFile]
+  );
+
+  // View -> Refresh (Alt+V R): refreshes Explorer tree AND reloads active clean cloud file
+  const handleViewRefresh = useCallback(() => {
+    if (extensionStatus !== 'connected') {
+      notify('Bridge is offline — nothing to refresh.');
+      return;
+    }
+    handleRefreshTree();
+    if (
+      activeFile &&
+      !activeFile.isDirectory &&
+      !activeFile.isUntitled &&
+      !activeFile.isDirty &&
+      activeFile.cloudProvider !== 'Standalone' &&
+      activeFile.cloudProvider !== 'Local Scratchpad'
+    ) {
+      handleReloadFromCloud(activeFile);
+      notify(`Refreshed workspace tree and reloaded ${activeFile.name}`);
+    } else {
+      notify('Refreshed workspace tree');
+    }
+  }, [extensionStatus, handleRefreshTree, activeFile, handleReloadFromCloud, notify]);
+
+  // Edit menu actions routed to active Monaco editor
+  const handleEditAction = useCallback(
+    async (action: EditorMenuAction) => {
+      const handle = editorActionsRef.current;
+      if (!handle) {
+        notify('Focus a text editor tab to use this edit action.');
+        return;
+      }
+
+      if (action === 'undo') {
+        handle.undo();
+      } else if (action === 'redo') {
+        handle.redo();
+      } else if (action === 'cut') {
+        if (isReadOnly) {
+          notify('Editing is disabled in read-only mode.');
+          return;
+        }
+        await handle.cut();
+      } else if (action === 'copy') {
+        await handle.copy();
+      } else if (action === 'paste') {
+        if (isReadOnly) {
+          notify('Editing is disabled in read-only mode.');
+          return;
+        }
+        const result = await handle.paste();
+        if (result === 'permission-denied') {
+          notify('Clipboard read blocked by browser — press Ctrl+V to paste.');
+        }
+      } else if (action === 'selectAll') {
+        handle.selectAll();
+      } else if (action === 'invertSelection') {
+        handle.invertSelection();
+      }
+    },
+    [isReadOnly, notify]
+  );
+
+  // Immediately close the given tab IDs, recording a snapshot for File -> Undo close tab (Alt+T U)
   const executeCloseTabs = useCallback(
     (tabIdsToClose: string[], discardDirty = false) => {
       if (tabIdsToClose.length === 0) return;
       const closeSet = new Set(tabIdsToClose);
+
+      // Snapshot closed tabs (and their files) as a single undoable batch (single tab or Close All batch)
+      const currentTabs = openTabsRef.current;
+      const currentFiles = filesRef.current;
+      const batch: ClosedTabSnapshot[] = [];
+      currentTabs.forEach((tab, idx) => {
+        if (!closeSet.has(tab.fileId)) return;
+        const matchedFile =
+          !tab.kind || tab.kind === 'file'
+            ? currentFiles.find(f => f.id === tab.fileId && !f.isDirectory)
+            : undefined;
+        const latestText = matchedFile
+          ? latestContentByIdRef.current[matchedFile.id] ?? matchedFile.content
+          : undefined;
+        batch.push({
+          tab: { ...tab },
+          fileSnapshot: matchedFile
+            ? {
+                ...matchedFile,
+                content: latestText ?? matchedFile.content,
+                isDirty: discardDirty ? false : matchedFile.isDirty,
+              }
+            : undefined,
+          originalIndex: idx,
+        });
+      });
+
+      if (batch.length > 0) {
+        closedTabsStackRef.current = [...closedTabsStackRef.current.slice(-19), batch];
+        setClosedTabsCount(closedTabsStackRef.current.length);
+      }
 
       setOpenTabs(prev => {
         const nextTabs = prev.filter(t => !closeSet.has(t.fileId));
@@ -1596,6 +1845,83 @@ export default function App() {
     },
     [extensionStatus]
   );
+
+  // File -> Undo close tab (Alt+T U): restores the last closed tab or Close All batch
+  const handleUndoCloseTab = useCallback(() => {
+    const stack = closedTabsStackRef.current;
+    if (stack.length === 0) {
+      notify('No recently closed tabs to reopen.');
+      return;
+    }
+
+    const batch = stack.pop()!;
+    setClosedTabsCount(stack.length);
+
+    const filesToReload: CloudFile[] = [];
+    const currentFiles = [...filesRef.current];
+    let filesChanged = false;
+
+    for (const snap of batch) {
+      if (!snap.fileSnapshot) continue;
+      const existingIdx = currentFiles.findIndex(f => f.id === snap.fileSnapshot!.id);
+      if (existingIdx >= 0) {
+        const existing = currentFiles[existingIdx];
+        if (existing.contentLoaded === false && !existing.isLoadingContent) {
+          currentFiles[existingIdx] = {
+            ...existing,
+            isLoadingContent: true,
+            loadError: undefined,
+          };
+          filesToReload.push(currentFiles[existingIdx]);
+          filesChanged = true;
+        }
+      } else {
+        const restored: CloudFile = {
+          ...snap.fileSnapshot,
+          externalVersion: (snap.fileSnapshot.externalVersion ?? 0) + 1,
+        };
+        if (restored.contentLoaded) {
+          latestContentByIdRef.current[restored.id] = restored.content;
+        } else if (!restored.isUntitled) {
+          restored.isLoadingContent = true;
+          filesToReload.push(restored);
+        }
+        currentFiles.push(restored);
+        filesChanged = true;
+      }
+    }
+
+    if (filesChanged) {
+      filesRef.current = currentFiles;
+      setFiles(currentFiles);
+    }
+
+    setOpenTabs(prev => {
+      const next = [...prev];
+      const existingIds = new Set(next.map(t => t.fileId));
+      const sorted = [...batch].sort((a, b) => a.originalIndex - b.originalIndex);
+      for (const snap of sorted) {
+        if (existingIds.has(snap.tab.fileId)) continue;
+        const insertAt = Math.min(Math.max(0, snap.originalIndex), next.length);
+        next.splice(insertAt, 0, snap.tab);
+        existingIds.add(snap.tab.fileId);
+      }
+      return next;
+    });
+
+    const lastRestored = batch[batch.length - 1];
+    if (lastRestored) {
+      setActiveTabId(lastRestored.tab.fileId);
+    }
+
+    filesToReload.forEach(file => readCloudFile(file));
+
+    notify(
+      batch.length === 1
+        ? `Reopened ${batch[0].tab.title}`
+        : `Reopened ${batch.length} closed tabs`
+    );
+  }, [readCloudFile, notify]);
 
   // Tab close (checks for unsaved edits before closing file tabs)
   const handleCloseTab = useCallback(
@@ -1659,40 +1985,52 @@ export default function App() {
     setOpenTabs(prev => prev.map(t => (t.fileId === fileId ? { ...t, previewMode: mode } : t)));
   }, []);
 
-  // Create a standalone untitled scratchpad file (File -> New)
-  const handleNewFile = useCallback(() => {
-    const num = untitledCounterRef.current++;
-    const title = `Untitled-${num}`;
-    const newId = `untitled-${Date.now()}-${num}`;
-    const newFile: CloudFile = {
-      id: newId,
-      name: title,
-      path: title,
-      parentRelativePath: '',
-      content: '',
-      externalVersion: 1,
-      contentLoaded: true,
-      driveRoot: false,
-      isDirectory: false,
-      isUntitled: true,
-      cloudProvider: 'Local Scratchpad',
-      mimeType: 'text/plain',
-      contentType: 'text',
-      encoding: 'utf-8',
-      lastModified: new Date().toLocaleTimeString(),
-      isDirty: false,
-    };
+  // Create a standalone untitled scratchpad file (File -> New -> Text file / Markdown file)
+  const handleNewFile = useCallback(
+    (kind: 'txt' | 'md' = 'txt') => {
+      const num = untitledCounterRef.current++;
+      const ext = kind === 'md' ? 'md' : 'txt';
+      const title = `Untitled-${num}.${ext}`;
+      const newId = `untitled-${Date.now()}-${num}`;
+      const newFile: CloudFile = {
+        id: newId,
+        name: title,
+        path: title,
+        parentRelativePath: '',
+        content: '',
+        externalVersion: 1,
+        contentLoaded: true,
+        driveRoot: false,
+        isDirectory: false,
+        isUntitled: true,
+        cloudProvider: 'Local Scratchpad',
+        mimeType: kind === 'md' ? 'text/markdown' : 'text/plain',
+        contentType: 'text',
+        encoding: 'utf-8',
+        lastModified: new Date().toLocaleTimeString(),
+        isDirty: false,
+      };
 
-    latestContentByIdRef.current[newId] = '';
-    setFiles(prev => [...prev, newFile]);
-    setOpenTabs(prev => [
-      ...prev,
-      { fileId: newId, path: title, title, previewMode: 'code' },
-    ]);
-    setActiveTabId(newId);
-    setEditorFocusSignal({ fileId: newId, nonce: Date.now() + Math.random() });
-    notify(`New untitled file: ${title}`);
-  }, [notify]);
+      latestContentByIdRef.current[newId] = '';
+      setFiles(prev => [...prev, newFile]);
+      setOpenTabs(prev => [
+        ...prev,
+        {
+          fileId: newId,
+          path: title,
+          title,
+          previewMode: kind === 'md' ? 'split' : 'code',
+        },
+      ]);
+      setActiveTabId(newId);
+      setEditorFocusSignal({ fileId: newId, nonce: Date.now() + Math.random() });
+      notify(`New ${kind === 'md' ? 'Markdown' : 'text'} file: ${title}`);
+    },
+    [notify]
+  );
+
+  const handleNewTextFile = useCallback(() => handleNewFile('txt'), [handleNewFile]);
+  const handleNewMarkdownFile = useCallback(() => handleNewFile('md'), [handleNewFile]);
 
   useEffect(() => {
     handleNewFileRef.current = handleNewFile;
@@ -2792,108 +3130,251 @@ export default function App() {
     [updateSettings]
   );
 
-  // Global keybindings (capture phase prevents double-firing with Monaco Editor)
+  // Active shortcut dispatch table derived from system defaults + user customShortcuts overrides
+  const shortcutDispatchTable = useMemo(
+    () => buildActiveDispatchTable(settings.customShortcuts),
+    [settings.customShortcuts]
+  );
+
+  const clearPendingChord = useCallback(() => {
+    if (chordTimerRef.current !== null) {
+      window.clearTimeout(chordTimerRef.current);
+      chordTimerRef.current = null;
+    }
+    pendingChordRef.current = null;
+    setPendingChord(null);
+  }, []);
+
+  // Central command executor invoked by both single-key shortcuts and two-key chords
+  const executeShortcutCommand = useCallback(
+    (commandId: ShortcutCommandId) => {
+      switch (commandId) {
+        case 'file.newText':
+        case 'file.newTab':
+          handleNewTextFile();
+          break;
+        case 'file.newMarkdown':
+          handleNewMarkdownFile();
+          break;
+        case 'file.closeTab':
+          if (activeTabId) handleCloseTab(activeTabId);
+          break;
+        case 'file.closeAllTabs':
+          handleCloseAllTabs();
+          break;
+        case 'file.undoCloseTab':
+          handleUndoCloseTab();
+          break;
+        case 'file.open':
+          setIsOpenFileModalOpen(true);
+          break;
+        case 'file.quickOpen':
+          openQuickOpen();
+          break;
+        case 'file.openDrive.pcloud':
+          handleOpenDriveFromMenu('pcloud');
+          break;
+        case 'file.openDrive.gdrive':
+          handleOpenDriveFromMenu('gdrive');
+          break;
+        case 'file.openDrive.dropbox':
+          handleOpenDriveFromMenu('dropbox');
+          break;
+        case 'file.openDrive.local':
+          handleOpenDriveFromMenu('local');
+          break;
+        case 'file.save':
+          handleSaveCurrent();
+          break;
+        case 'file.saveAs':
+          handleOpenSaveAs();
+          break;
+        case 'file.saveAll':
+          handleSaveAll();
+          break;
+        case 'edit.undo':
+          void handleEditAction('undo');
+          break;
+        case 'edit.redo':
+          void handleEditAction('redo');
+          break;
+        case 'edit.cut':
+          void handleEditAction('cut');
+          break;
+        case 'edit.copy':
+          void handleEditAction('copy');
+          break;
+        case 'edit.paste':
+          void handleEditAction('paste');
+          break;
+        case 'edit.selectAll':
+          void handleEditAction('selectAll');
+          break;
+        case 'edit.invertSelection':
+          void handleEditAction('invertSelection');
+          break;
+        case 'edit.preferences':
+          handleOpenPreferences();
+          break;
+        case 'view.refresh':
+          handleViewRefresh();
+          break;
+        case 'view.toggleSidebar':
+          updateSettings({ sidebarOpen: !isSidebarOpen });
+          break;
+        case 'view.searchWorkspace':
+          setIsSearchOpen(true);
+          break;
+        case 'view.toggleWordWrap':
+          updateSettings({ wordWrap: !wordWrap });
+          break;
+        case 'view.toggleMinimap':
+          updateSettings({ minimap: !minimap });
+          break;
+        case 'view.systemShortcuts':
+          handleOpenSystemShortcuts();
+          break;
+        case 'view.customShortcuts':
+          handleOpenCustomShortcuts();
+          break;
+        case 'view.commandPalette':
+          openCommandPalette();
+          break;
+        case 'bridge.status':
+          handleOpenBridgeStatus();
+          break;
+        case 'bridge.interactionsLog':
+          handleOpenBridgeDebugger();
+          break;
+        case 'help.bridgeDocs':
+          setIsShortcutsOpen(true);
+          break;
+        case 'help.about':
+          setIsAboutOpen(true);
+          break;
+      }
+    },
+    [
+      handleNewTextFile,
+      handleNewMarkdownFile,
+      activeTabId,
+      handleCloseTab,
+      handleCloseAllTabs,
+      handleUndoCloseTab,
+      openQuickOpen,
+      handleOpenDriveFromMenu,
+      handleSaveCurrent,
+      handleOpenSaveAs,
+      handleSaveAll,
+      handleEditAction,
+      handleOpenPreferences,
+      handleViewRefresh,
+      updateSettings,
+      isSidebarOpen,
+      wordWrap,
+      minimap,
+      handleOpenSystemShortcuts,
+      handleOpenCustomShortcuts,
+      openCommandPalette,
+      handleOpenBridgeStatus,
+      handleOpenBridgeDebugger,
+    ]
+  );
+
+  // Global capture-phase shortcut & two-key chord engine (runs before Monaco receives key events)
   useEffect(() => {
     const handleGlobalKeyDown = (e: KeyboardEvent) => {
       const hasBlockingModal = Boolean(
         isPaletteOpen ||
+          isOpenFileModalOpen ||
           isSearchOpen ||
           isShortcutsOpen ||
           isAboutOpen ||
           isExportPrefsOpen ||
           isImportPrefsOpen ||
           saveAsTargetFileId ||
-          pendingCloseRequest
+          pendingCloseRequest ||
+          isRecordingShortcut
       );
 
       if (hasBlockingModal) {
+        if (pendingChordRef.current) clearPendingChord();
         return;
       }
 
-      const isCmdOrCtrl = e.metaKey || e.ctrlKey;
-      const isKeyN = e.code === 'KeyN' || e.key.toLowerCase() === 'n';
-      const isKeyS = e.code === 'KeyS' || e.key.toLowerCase() === 's';
-      const isKeyP = e.code === 'KeyP' || e.key.toLowerCase() === 'p';
+      // If waiting for the second key of a two-step chord (e.g. Alt+T -> C), capture it cleanly
+      if (pendingChordRef.current) {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          clearPendingChord();
+          return;
+        }
 
-      // New File: Alt+N
-      if (e.altKey && !isCmdOrCtrl && !e.shiftKey && isKeyN) {
+        const secondStep = formatKeyEventStep(e);
+        if (!secondStep) {
+          // Ignore lone modifier presses (e.g. releasing/re-pressing Alt mid-chord)
+          return;
+        }
+
         e.preventDefault();
         e.stopPropagation();
-        handleNewFile();
+
+        const activePrefix = pendingChordRef.current.prefix;
+        const candidates = shortcutDispatchTable.chordPrefixes.get(activePrefix) || [];
+        const matched = candidates.find(entry =>
+          matchesChordSecondStep(secondStep, entry.steps[1], activePrefix)
+        );
+        clearPendingChord();
+
+        if (matched) {
+          executeShortcutCommand(matched.commandId);
+        } else {
+          notify(`Unknown shortcut chord: ${activePrefix} ${secondStep}`);
+        }
         return;
       }
 
-      // Save As...: Ctrl+Shift+S or Ctrl+Alt+N
-      if (
-        (isCmdOrCtrl && e.shiftKey && !e.altKey && isKeyS) ||
-        (isCmdOrCtrl && e.altKey && !e.shiftKey && isKeyN)
-      ) {
+      const step = formatKeyEventStep(e);
+      if (!step) {
+        return;
+      }
+
+      // Check two-key chord prefixes first (e.g. Alt+N, Alt+T, Alt+O, Alt+E, Alt+V, Alt+B, Alt+H)
+      const chordMatches = shortcutDispatchTable.chordPrefixes.get(step);
+      if (chordMatches && chordMatches.length > 0) {
         e.preventDefault();
         e.stopPropagation();
-        handleOpenSaveAs();
+        const nextKeys = Array.from(new Set(chordMatches.map(m => m.steps[1])));
+        const chordState = { prefix: step, nextKeys };
+        pendingChordRef.current = chordState;
+        setPendingChord(chordState);
+        if (chordTimerRef.current !== null) {
+          window.clearTimeout(chordTimerRef.current);
+        }
+        chordTimerRef.current = window.setTimeout(() => {
+          clearPendingChord();
+        }, 2000);
         return;
       }
 
-      // Save: Ctrl+S (routes untitled files to Save As...)
-      if (isCmdOrCtrl && !e.shiftKey && !e.altKey && isKeyS) {
+      // Check single-step shortcuts (e.g. Alt+S, Alt+Shift+S, Alt+A, Ctrl+S, Ctrl+P, Ctrl+Shift+P, F1)
+      const singleMatch = shortcutDispatchTable.singleBindings.get(step);
+      if (singleMatch) {
         e.preventDefault();
         e.stopPropagation();
-        handleSaveCurrent();
+        executeShortcutCommand(singleMatch.commandId);
         return;
       }
 
-      if (isCmdOrCtrl && e.shiftKey && isKeyP) {
-        e.preventDefault();
-        e.stopPropagation();
-        openCommandPalette();
-        return;
-      }
-
-      if (e.key === 'F1') {
-        e.preventDefault();
-        e.stopPropagation();
-        openCommandPalette();
-        return;
-      }
-
-      if (isCmdOrCtrl && !e.shiftKey && !e.altKey && isKeyP) {
-        e.preventDefault();
-        e.stopPropagation();
-        openQuickOpen();
-        return;
-      }
-
-      if (isCmdOrCtrl && e.shiftKey && e.key.toLowerCase() === 'f') {
-        e.preventDefault();
-        e.stopPropagation();
-        setIsSearchOpen(true);
-        return;
-      }
-
-      if (isCmdOrCtrl && !e.shiftKey && e.key.toLowerCase() === 'b') {
-        e.preventDefault();
-        updateSettings({ sidebarOpen: !isSidebarOpen });
-        return;
-      }
-
-      if (isCmdOrCtrl && e.key === ',') {
-        e.preventDefault();
-        handleOpenPreferences();
-        return;
-      }
-
-      if (isCmdOrCtrl && !e.shiftKey && e.key.toLowerCase() === 'w' && activeTabId) {
-        e.preventDefault();
-        e.stopPropagation();
-        handleCloseTab(activeTabId);
-        return;
-      }
-
+      // Escape closes active virtual utility tabs
       if (
         e.key === 'Escape' &&
         (activeTabId === BRIDGE_STATUS_TAB_ID ||
           activeTabId === BRIDGE_DEBUGGER_TAB_ID ||
-          activeTabId === PREFERENCES_TAB_ID)
+          activeTabId === PREFERENCES_TAB_ID ||
+          activeTabId === SYSTEM_SHORTCUTS_TAB_ID ||
+          activeTabId === CUSTOM_SHORTCUTS_TAB_ID)
       ) {
         e.preventDefault();
         handleCloseTab(activeTabId);
@@ -2901,19 +3382,18 @@ export default function App() {
     };
 
     window.addEventListener('keydown', handleGlobalKeyDown, true);
-    return () => window.removeEventListener('keydown', handleGlobalKeyDown, true);
+    return () => {
+      window.removeEventListener('keydown', handleGlobalKeyDown, true);
+    };
   }, [
-    handleNewFile,
-    handleOpenSaveAs,
-    handleSaveCurrent,
-    openCommandPalette,
-    openQuickOpen,
-    updateSettings,
-    isSidebarOpen,
-    handleOpenPreferences,
+    shortcutDispatchTable,
+    executeShortcutCommand,
+    clearPendingChord,
     activeTabId,
     handleCloseTab,
+    notify,
     isPaletteOpen,
+    isOpenFileModalOpen,
     isSearchOpen,
     isShortcutsOpen,
     isAboutOpen,
@@ -2921,30 +3401,115 @@ export default function App() {
     isImportPrefsOpen,
     saveAsTargetFileId,
     pendingCloseRequest,
+    isRecordingShortcut,
   ]);
 
+  // Clean up chord timer on unmount
+  useEffect(() => {
+    return () => {
+      if (chordTimerRef.current !== null) {
+        window.clearTimeout(chordTimerRef.current);
+      }
+    };
+  }, []);
+
   // Unified IDE Command list for Command Palette (Ctrl+Shift+P / F1 / >)
-  const ideCommands = useMemo<IdeCommand[]>(
-    () => [
+  const ideCommands = useMemo<IdeCommand[]>(() => {
+    const sc = (id: ShortcutCommandId) =>
+      getEffectivePrimaryShortcut(id, settings.customShortcuts) || undefined;
+    return [
       {
-        id: 'file.new',
+        id: 'file.newText',
         category: 'File',
-        label: 'New File',
-        shortcut: 'Alt+N',
-        action: handleNewFile,
+        label: 'New Text file',
+        shortcut: sc('file.newText'),
+        action: handleNewTextFile,
+      },
+      {
+        id: 'file.newMarkdown',
+        category: 'File',
+        label: 'New Markdown file',
+        shortcut: sc('file.newMarkdown'),
+        action: handleNewMarkdownFile,
+      },
+      {
+        id: 'file.newTab',
+        category: 'File',
+        label: 'New tab',
+        shortcut: sc('file.newTab'),
+        action: handleNewTextFile,
+      },
+      {
+        id: 'file.closeTab',
+        category: 'File',
+        label: 'Close tab',
+        shortcut: sc('file.closeTab'),
+        disabled: !activeTabId,
+        action: () => activeTabId && handleCloseTab(activeTabId),
+      },
+      {
+        id: 'file.closeAllTabs',
+        category: 'File',
+        label: 'Close all tabs',
+        shortcut: sc('file.closeAllTabs'),
+        disabled: openTabs.length === 0,
+        action: handleCloseAllTabs,
+      },
+      {
+        id: 'file.undoCloseTab',
+        category: 'File',
+        label: 'Undo close tab',
+        shortcut: sc('file.undoCloseTab'),
+        disabled: closedTabsCount === 0,
+        action: handleUndoCloseTab,
+      },
+      {
+        id: 'file.open',
+        category: 'File',
+        label: 'Open...',
+        shortcut: sc('file.open'),
+        action: () => setIsOpenFileModalOpen(true),
       },
       {
         id: 'file.quickOpen',
         category: 'File',
         label: 'Quick Open...',
-        shortcut: 'Ctrl+P',
+        shortcut: sc('file.quickOpen'),
         action: openQuickOpen,
+      },
+      {
+        id: 'file.openDrive.pcloud',
+        category: 'File',
+        label: 'Open Drive: pCloud',
+        shortcut: sc('file.openDrive.pcloud'),
+        action: () => handleOpenDriveFromMenu('pcloud'),
+      },
+      {
+        id: 'file.openDrive.gdrive',
+        category: 'File',
+        label: 'Open Drive: Google Drive',
+        shortcut: sc('file.openDrive.gdrive'),
+        action: () => handleOpenDriveFromMenu('gdrive'),
+      },
+      {
+        id: 'file.openDrive.dropbox',
+        category: 'File',
+        label: 'Open Drive: Dropbox',
+        shortcut: sc('file.openDrive.dropbox'),
+        action: () => handleOpenDriveFromMenu('dropbox'),
+      },
+      {
+        id: 'file.openDrive.local',
+        category: 'File',
+        label: 'Open Drive: Local',
+        shortcut: sc('file.openDrive.local'),
+        action: () => handleOpenDriveFromMenu('local'),
       },
       {
         id: 'file.save',
         category: 'File',
         label: 'Save Active File',
-        shortcut: 'Ctrl+S',
+        shortcut: sc('file.save'),
         disabled:
           !activeFile ||
           activeFile.isLoadingContent ||
@@ -2957,7 +3522,7 @@ export default function App() {
         id: 'file.saveAs',
         category: 'File',
         label: 'Save As...',
-        shortcut: 'Ctrl+Shift+S',
+        shortcut: sc('file.saveAs'),
         disabled:
           !activeFile ||
           activeFile.isLoadingContent ||
@@ -2969,36 +3534,38 @@ export default function App() {
         id: 'file.saveAll',
         category: 'File',
         label: `Save All Modified Files${dirtyFilesCount > 0 ? ` (${dirtyFilesCount})` : ''}`,
+        shortcut: sc('file.saveAll'),
         disabled: dirtyFilesCount === 0 || isSaving || isReadOnly || !canSave,
         action: handleSaveAll,
       },
       {
-        id: 'file.closeTab',
-        category: 'File',
-        label: 'Close Active Editor Tab',
-        shortcut: 'Ctrl+W',
-        disabled: !activeTabId,
-        action: () => activeTabId && handleCloseTab(activeTabId),
-      },
-      {
-        id: 'file.closeAllTabs',
-        category: 'File',
-        label: 'Close All Editor Tabs',
-        disabled: openTabs.length === 0,
-        action: handleCloseAllTabs,
+        id: 'edit.invertSelection',
+        category: 'Edit',
+        label: 'Invert Selection',
+        shortcut: sc('edit.invertSelection'),
+        disabled: !hasActiveTextEditor,
+        action: () => void handleEditAction('invertSelection'),
       },
       {
         id: 'edit.preferences',
         category: 'Edit',
         label: 'Open Preferences',
-        shortcut: 'Ctrl+,',
+        shortcut: sc('edit.preferences'),
         action: handleOpenPreferences,
+      },
+      {
+        id: 'view.refresh',
+        category: 'View',
+        label: 'Refresh Workspace & Active File',
+        shortcut: sc('view.refresh'),
+        disabled: extensionStatus !== 'connected',
+        action: handleViewRefresh,
       },
       {
         id: 'view.toggleSidebar',
         category: 'View',
         label: 'Toggle Primary Side Bar',
-        shortcut: 'Ctrl+B',
+        shortcut: sc('view.toggleSidebar'),
         active: isSidebarOpen,
         action: () => updateSettings({ sidebarOpen: !isSidebarOpen }),
       },
@@ -3006,13 +3573,14 @@ export default function App() {
         id: 'view.searchWorkspace',
         category: 'View',
         label: 'Search Workspace...',
-        shortcut: 'Ctrl+Shift+F',
+        shortcut: sc('view.searchWorkspace'),
         action: () => setIsSearchOpen(true),
       },
       {
         id: 'view.toggleWordWrap',
         category: 'View',
         label: 'Toggle Word Wrap',
+        shortcut: sc('view.toggleWordWrap'),
         active: wordWrap,
         action: () => updateSettings({ wordWrap: !wordWrap }),
       },
@@ -3020,8 +3588,23 @@ export default function App() {
         id: 'view.toggleMinimap',
         category: 'View',
         label: 'Toggle Code Minimap',
+        shortcut: sc('view.toggleMinimap'),
         active: minimap,
         action: () => updateSettings({ minimap: !minimap }),
+      },
+      {
+        id: 'view.systemShortcuts',
+        category: 'View',
+        label: 'Shortcuts: System shortcuts',
+        shortcut: sc('view.systemShortcuts'),
+        action: handleOpenSystemShortcuts,
+      },
+      {
+        id: 'view.customShortcuts',
+        category: 'View',
+        label: 'Shortcuts: Custom shortcuts',
+        shortcut: sc('view.customShortcuts'),
+        action: handleOpenCustomShortcuts,
       },
       {
         id: 'view.expandFoldersLazy',
@@ -3045,12 +3628,14 @@ export default function App() {
         id: 'bridge.status',
         category: 'Bridge',
         label: 'Open Extension Bridge Status',
+        shortcut: sc('bridge.status'),
         action: handleOpenBridgeStatus,
       },
       {
-        id: 'bridge.debugger',
+        id: 'bridge.interactionsLog',
         category: 'Bridge',
-        label: 'Show Extension Bridge Debugger',
+        label: 'Show Interactions Log',
+        shortcut: sc('bridge.interactionsLog'),
         action: handleOpenBridgeDebugger,
       },
       {
@@ -3066,13 +3651,6 @@ export default function App() {
         label: 'Disconnect Bridge Session',
         disabled: extensionStatus === 'disconnected',
         action: stopBridge,
-      },
-      {
-        id: 'bridge.refreshTree',
-        category: 'Bridge',
-        label: 'Refresh Workspace Tree',
-        disabled: extensionStatus !== 'connected',
-        action: handleRefreshTree,
       },
       {
         id: 'preferences.lightMode',
@@ -3116,87 +3694,111 @@ export default function App() {
         },
       },
       {
-        id: 'help.shortcuts',
+        id: 'help.bridgeDocs',
         category: 'Help',
-        label: 'Shortcuts and Docs',
+        label: 'Bridge Documentation',
+        shortcut: sc('help.bridgeDocs'),
         action: () => setIsShortcutsOpen(true),
       },
       {
         id: 'help.about',
         category: 'Help',
         label: 'About Monarch IDE',
+        shortcut: sc('help.about'),
         action: () => setIsAboutOpen(true),
       },
-    ],
-    [
-      handleNewFile,
-      openQuickOpen,
-      activeFile,
-      isSaving,
-      isReadOnly,
-      canSave,
-      handleSaveCurrent,
-      handleOpenSaveAs,
-      dirtyFilesCount,
-      handleSaveAll,
-      activeTabId,
-      handleCloseTab,
-      openTabs.length,
-      handleCloseAllTabs,
-      handleOpenPreferences,
-      isSidebarOpen,
-      updateSettings,
-      wordWrap,
-      minimap,
-      triggerSidebarFolderAction,
-      handleOpenBridgeStatus,
-      handleOpenBridgeDebugger,
-      extensionStatus,
-      startBridge,
-      stopBridge,
-      handleRefreshTree,
-      settings.colorMode,
-      setColorMode,
-      notify,
-      resetSettings,
-    ]
-  );
+    ];
+  }, [
+    settings.customShortcuts,
+    settings.colorMode,
+    handleNewTextFile,
+    handleNewMarkdownFile,
+    activeTabId,
+    handleCloseTab,
+    openTabs.length,
+    handleCloseAllTabs,
+    closedTabsCount,
+    handleUndoCloseTab,
+    openQuickOpen,
+    handleOpenDriveFromMenu,
+    activeFile,
+    isSaving,
+    isReadOnly,
+    canSave,
+    handleSaveCurrent,
+    handleOpenSaveAs,
+    dirtyFilesCount,
+    handleSaveAll,
+    hasActiveTextEditor,
+    handleEditAction,
+    handleOpenPreferences,
+    extensionStatus,
+    handleViewRefresh,
+    isSidebarOpen,
+    updateSettings,
+    wordWrap,
+    minimap,
+    handleOpenSystemShortcuts,
+    handleOpenCustomShortcuts,
+    triggerSidebarFolderAction,
+    handleOpenBridgeStatus,
+    handleOpenBridgeDebugger,
+    startBridge,
+    stopBridge,
+    setColorMode,
+    notify,
+    resetSettings,
+  ]);
 
   return (
     <div className="h-screen w-screen flex flex-col bg-slate-50 dark:bg-[#18181b] text-slate-900 dark:text-zinc-200 select-auto overflow-hidden">
-      {/* Always-Visible Main Menu Bar + Centered Command Palette Bar */}
+      {/* Always-Visible Standardised Main Menu Bar + Centered Command Palette Bar */}
       <MenuBar
         workspaceName={workspaceName}
         hasActiveFile={Boolean(activeFile)}
+        hasActiveTextEditor={hasActiveTextEditor}
         hasActiveTab={Boolean(activeTabId)}
         openTabsCount={openTabs.length}
+        closedTabsCount={closedTabsCount}
         isActiveFileUntitled={Boolean(activeFile?.isUntitled)}
         isActiveFileLoaded={Boolean(activeFile && activeFile.contentLoaded !== false && !activeFile.isLoadingContent)}
         dirtyFilesCount={dirtyFilesCount}
         isSaving={isSaving}
         isReadOnly={isReadOnly}
         canSave={canSave}
+        isBridgeConnected={extensionStatus === 'connected'}
+        drives={handshakeInfo?.drives}
         sidebarOpen={isSidebarOpen}
         wordWrap={wordWrap}
         minimap={minimap}
+        customShortcuts={settings.customShortcuts}
         onOpenCommandPalette={openCommandPalette}
-        onNewFile={handleNewFile}
-        onOpenQuickOpen={openQuickOpen}
-        onSaveCurrent={() => handleSaveCurrent()}
-        onSaveAs={() => handleOpenSaveAs()}
-        onSaveAll={handleSaveAll}
+        onNewTextFile={handleNewTextFile}
+        onNewMarkdownFile={handleNewMarkdownFile}
+        onNewTab={handleNewTextFile}
         onCloseActiveTab={() => {
           if (activeTabId) handleCloseTab(activeTabId);
         }}
         onCloseAllTabs={handleCloseAllTabs}
+        onUndoCloseTab={handleUndoCloseTab}
+        onOpenCloudFileModal={() => setIsOpenFileModalOpen(true)}
+        onOpenQuickOpen={openQuickOpen}
+        onOpenDrive={handleOpenDriveFromMenu}
+        onSaveCurrent={() => handleSaveCurrent()}
+        onSaveAs={() => handleOpenSaveAs()}
+        onSaveAll={handleSaveAll}
+        onEditAction={action => void handleEditAction(action)}
         onOpenPreferences={handleOpenPreferences}
+        onRefreshView={handleViewRefresh}
         onToggleSidebar={() => updateSettings({ sidebarOpen: !isSidebarOpen })}
         onOpenSearch={() => setIsSearchOpen(true)}
         onToggleWordWrap={() => updateSettings({ wordWrap: !wordWrap })}
         onToggleMinimap={() => updateSettings({ minimap: !minimap })}
+        onOpenSystemShortcuts={handleOpenSystemShortcuts}
+        onOpenCustomShortcuts={handleOpenCustomShortcuts}
         onOpenBridgeStatus={handleOpenBridgeStatus}
         onOpenBridgeDebugger={handleOpenBridgeDebugger}
-        onOpenShortcuts={() => setIsShortcutsOpen(true)}
+        onOpenBridgeDocs={() => setIsShortcutsOpen(true)}
         onOpenAbout={() => setIsAboutOpen(true)}
       />
 
@@ -3306,6 +3908,7 @@ export default function App() {
             openTabs={openTabs}
             activeTabId={activeTabId}
             files={files}
+            closeTabShortcut={getEffectivePrimaryShortcut('file.closeTab', settings.customShortcuts)}
             onSelectTab={handleSelectTab}
             onCloseTab={handleCloseTab}
             onCloseAllTabs={handleCloseAllTabs}
@@ -3380,11 +3983,48 @@ export default function App() {
                     onClose={() => handleCloseTab(PREFERENCES_TAB_ID)}
                   />
                 }
+                systemShortcutsView={
+                  <ShortcutsPage
+                    mode="system"
+                    customShortcuts={settings.customShortcuts}
+                    onUpdateCustomShortcuts={next => {
+                      updateSettings({ customShortcuts: next });
+                      notify('Custom shortcuts updated');
+                    }}
+                    onSwitchMode={target =>
+                      target === 'custom'
+                        ? handleOpenCustomShortcuts()
+                        : handleOpenSystemShortcuts()
+                    }
+                    onClose={() => handleCloseTab(SYSTEM_SHORTCUTS_TAB_ID)}
+                  />
+                }
+                customShortcutsView={
+                  <ShortcutsPage
+                    mode="custom"
+                    customShortcuts={settings.customShortcuts}
+                    onUpdateCustomShortcuts={next => {
+                      updateSettings({ customShortcuts: next });
+                      notify('Custom shortcuts saved');
+                    }}
+                    onSwitchMode={target =>
+                      target === 'system'
+                        ? handleOpenSystemShortcuts()
+                        : handleOpenCustomShortcuts()
+                    }
+                    onRecordingStateChange={setIsRecordingShortcut}
+                    onClose={() => handleCloseTab(CUSTOM_SHORTCUTS_TAB_ID)}
+                  />
+                }
+                newFileShortcutLabel={getEffectivePrimaryShortcut('file.newText', settings.customShortcuts)}
+                quickOpenShortcutLabel={getEffectivePrimaryShortcut('file.quickOpen', settings.customShortcuts)}
+                searchShortcutLabel={getEffectivePrimaryShortcut('view.searchWorkspace', settings.customShortcuts)}
+                editorActionsRef={editorActionsRef}
                 onLoadSampleWorkspace={handleLoadSampleWorkspace}
                 onContentChange={handleContentChange}
                 onSaveFile={handleSaveCurrent}
                 onSaveAsFile={handleOpenSaveAs}
-                onNewFile={handleNewFile}
+                onNewFile={handleNewTextFile}
                 onRetryLoadFile={handleRetryLoadFile}
                 onReloadFromCloud={handleReloadFromCloud}
                 onOverwriteCloud={handleForceOverwriteCloud}
@@ -3412,6 +4052,7 @@ export default function App() {
         extensionStatus={extensionStatus}
         isReadOnly={isReadOnly}
         statusNotification={statusNotification}
+        pendingChord={pendingChord}
         onOpenBridgeStatus={handleOpenBridgeStatus}
       />
 
@@ -3425,7 +4066,26 @@ export default function App() {
         onSelectFile={handleSelectFile}
       />
 
-      {/* Global Workspace Search (Cmd+Shift+F) Modal */}
+      {/* File -> Open Cloud File Picker Modal (Alt+O O) */}
+      <OpenCloudFileModal
+        isOpen={isOpenFileModalOpen}
+        files={files}
+        selectedFolder={selectedFolder}
+        isBridgeConnected={extensionStatus === 'connected'}
+        availableDrives={connectedDrives}
+        defaultDrive={
+          selectedDrive && selectedDrive !== 'all'
+            ? selectedDrive
+            : cloudProvider !== 'all' && cloudProvider !== 'Standalone'
+              ? cloudProvider
+              : connectedDrives[0] || 'pcloud'
+        }
+        listDriveEntries={listDriveEntries}
+        onOpenFile={handleOpenCloudFileSelection}
+        onClose={() => setIsOpenFileModalOpen(false)}
+      />
+
+      {/* Global Workspace Search (Ctrl+Shift+F) Modal */}
       <SearchWorkspaceModal
         isOpen={isSearchOpen}
         files={files}
@@ -3433,13 +4093,14 @@ export default function App() {
         onSelectFile={handleSelectFile}
       />
 
-      {/* Shortcuts & Documentation Modal */}
+      {/* Bridge Documentation Modal (Help -> Bridge Documentation) */}
       <ShortcutsModal
         isOpen={isShortcutsOpen}
         onClose={() => setIsShortcutsOpen(false)}
+        onOpenSystemShortcuts={handleOpenSystemShortcuts}
       />
 
-      {/* About Monarch IDE Modal */}
+      {/* About Monarch IDE Modal (Alt+H A) */}
       <AboutModal
         isOpen={isAboutOpen}
         extensionStatus={extensionStatus}

@@ -16,6 +16,7 @@ import {
   FileText,
   Bell,
   Lock,
+  Keyboard,
 } from 'lucide-react';
 import { CloudFile, ExtensionStatus, OpenTab } from '../types/ide';
 import {
@@ -37,6 +38,7 @@ interface StatusBarProps {
   extensionStatus: ExtensionStatus;
   isReadOnly: boolean;
   statusNotification: string | null;
+  pendingChord?: { prefix: string; nextKeys: string[] } | null;
   onOpenBridgeStatus: () => void;
 }
 
@@ -49,6 +51,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
   extensionStatus,
   isReadOnly,
   statusNotification,
+  pendingChord = null,
   onOpenBridgeStatus,
 }) => {
   const language = activeFile ? getMonacoLanguage(activeFile.name) : 'plaintext';
@@ -135,8 +138,18 @@ export const StatusBar: React.FC<StatusBarProps> = ({
           </div>
         )}
 
+        {/* Live two-key chord indicator */}
+        {pendingChord && (
+          <div className="flex items-center gap-1.5 text-white bg-blue-600 px-2 py-0.5 rounded shrink-0">
+            <Keyboard className="w-3 h-3 shrink-0" />
+            <span>
+              {pendingChord.prefix} pressed — waiting for next key ({pendingChord.nextKeys.join(', ')}) · Esc to cancel
+            </span>
+          </div>
+        )}
+
         {/* Status notification toast */}
-        {statusNotification && (
+        {!pendingChord && statusNotification && (
           <div className="hidden md:flex items-center gap-1 text-slate-800 dark:text-zinc-200 bg-white dark:bg-zinc-800/80 px-2 py-0.5 rounded border border-slate-300 dark:border-zinc-700/60 shrink-0">
             <Bell className="w-2.5 h-2.5 text-blue-600 dark:text-blue-400 shrink-0" />
             <span className="truncate max-w-[260px]">{statusNotification}</span>

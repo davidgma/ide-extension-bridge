@@ -1,7 +1,8 @@
 /**
- * Always-Visible Top Main Menu Bar (Step 3).
- * Houses File, Edit, View, Bridge, and Help dropdown menus with hover-switching
- * and keyboard shortcut labels, replacing the old top Header toolbar.
+ * Always-Visible Standardised Top Main Menu Bar for Monarch IDE.
+ * Implements consistent cross-project File, Edit, View, Bridge, and Help menus with
+ * hover/click nested flyout submenus (File -> New, File -> Open Drive, View -> Shortcuts)
+ * and dynamic keyboard shortcut labels driven by the central shortcut registry.
  *
  * Official Documentation:
  * - React: https://react.dev/reference/react
@@ -11,6 +12,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import {
   Check,
+  ChevronRight,
   SlidersHorizontal,
   Radio,
   Bug,
@@ -24,92 +26,168 @@ import {
   BookOpen,
   Info,
   FilePlus,
+  FileText,
+  FileCode,
+  FolderOpen,
+  HardDrive,
   SaveAll,
   X,
   XCircle,
+  RotateCcw,
+  Undo2,
+  Redo2,
+  Scissors,
+  Copy,
+  ClipboardPaste,
+  TextSelect,
+  Contrast,
+  RefreshCw,
+  Keyboard,
+  Sliders,
 } from 'lucide-react';
+import { CloudProvider, H2DriveStatus } from '../types/ide';
+import { getEffectivePrimaryShortcut, ShortcutCommandId } from '../utils/shortcuts';
 
 type TopMenuKey = 'file' | 'edit' | 'view' | 'bridge' | 'help';
+type SubMenuKey = 'file-new' | 'file-open-drive' | 'view-shortcuts' | null;
+
+export type EditorMenuAction =
+  | 'undo'
+  | 'redo'
+  | 'cut'
+  | 'copy'
+  | 'paste'
+  | 'selectAll'
+  | 'invertSelection';
 
 interface MenuBarProps {
   workspaceName: string;
   hasActiveFile: boolean;
+  hasActiveTextEditor: boolean;
   hasActiveTab: boolean;
   openTabsCount: number;
+  closedTabsCount: number;
   isActiveFileUntitled: boolean;
   isActiveFileLoaded: boolean;
   dirtyFilesCount: number;
   isSaving: boolean;
   isReadOnly: boolean;
   canSave: boolean;
+  isBridgeConnected: boolean;
+  drives?: Record<string, H2DriveStatus>;
   sidebarOpen: boolean;
   wordWrap: boolean;
   minimap: boolean;
+  customShortcuts: Record<string, string>;
   onOpenCommandPalette: () => void;
-  onNewFile: () => void;
+  onNewTextFile: () => void;
+  onNewMarkdownFile: () => void;
+  onNewTab: () => void;
+  onCloseActiveTab: () => void;
+  onCloseAllTabs: () => void;
+  onUndoCloseTab: () => void;
+  onOpenCloudFileModal: () => void;
   onOpenQuickOpen: () => void;
+  onOpenDrive: (provider: CloudProvider) => void;
   onSaveCurrent: () => void;
   onSaveAs: () => void;
   onSaveAll: () => void;
-  onCloseActiveTab: () => void;
-  onCloseAllTabs: () => void;
+  onEditAction: (action: EditorMenuAction) => void;
   onOpenPreferences: () => void;
+  onRefreshView: () => void;
   onToggleSidebar: () => void;
   onOpenSearch: () => void;
   onToggleWordWrap: () => void;
   onToggleMinimap: () => void;
+  onOpenSystemShortcuts: () => void;
+  onOpenCustomShortcuts: () => void;
   onOpenBridgeStatus: () => void;
   onOpenBridgeDebugger: () => void;
-  onOpenShortcuts: () => void;
+  onOpenBridgeDocs: () => void;
   onOpenAbout: () => void;
 }
+
+const STANDARD_DRIVES: ReadonlyArray<{
+  key: CloudProvider;
+  label: string;
+  commandId: ShortcutCommandId;
+}> = [
+  { key: 'pcloud', label: 'pCloud', commandId: 'file.openDrive.pcloud' },
+  { key: 'gdrive', label: 'Google Drive', commandId: 'file.openDrive.gdrive' },
+  { key: 'dropbox', label: 'Dropbox', commandId: 'file.openDrive.dropbox' },
+  { key: 'local', label: 'Local', commandId: 'file.openDrive.local' },
+];
 
 export const MenuBar: React.FC<MenuBarProps> = ({
   workspaceName,
   hasActiveFile,
+  hasActiveTextEditor,
   hasActiveTab,
   openTabsCount,
+  closedTabsCount,
   isActiveFileUntitled,
   isActiveFileLoaded,
   dirtyFilesCount,
   isSaving,
   isReadOnly,
   canSave,
+  isBridgeConnected,
+  drives,
   sidebarOpen,
   wordWrap,
   minimap,
+  customShortcuts,
   onOpenCommandPalette,
-  onNewFile,
+  onNewTextFile,
+  onNewMarkdownFile,
+  onNewTab,
+  onCloseActiveTab,
+  onCloseAllTabs,
+  onUndoCloseTab,
+  onOpenCloudFileModal,
   onOpenQuickOpen,
+  onOpenDrive,
   onSaveCurrent,
   onSaveAs,
   onSaveAll,
-  onCloseActiveTab,
-  onCloseAllTabs,
+  onEditAction,
   onOpenPreferences,
+  onRefreshView,
   onToggleSidebar,
   onOpenSearch,
   onToggleWordWrap,
   onToggleMinimap,
+  onOpenSystemShortcuts,
+  onOpenCustomShortcuts,
   onOpenBridgeStatus,
   onOpenBridgeDebugger,
-  onOpenShortcuts,
+  onOpenBridgeDocs,
   onOpenAbout,
 }) => {
   const [openMenu, setOpenMenu] = useState<TopMenuKey | null>(null);
+  const [openSubMenu, setOpenSubMenu] = useState<SubMenuKey>(null);
   const menuContainerRef = useRef<HTMLDivElement>(null);
 
-  // Close menus when clicking outside or pressing Escape (capture phase prevents also closing an active virtual tab)
+  const shortcutFor = (id: ShortcutCommandId) => getEffectivePrimaryShortcut(id, customShortcuts);
+
+  const closeAllMenus = () => {
+    setOpenMenu(null);
+    setOpenSubMenu(null);
+  };
+
+  // Close menus when clicking outside or pressing Escape (capture phase avoids closing virtual tabs)
   useEffect(() => {
     const handleOutsideClick = (e: MouseEvent) => {
       if (menuContainerRef.current && !menuContainerRef.current.contains(e.target as Node)) {
         setOpenMenu(null);
+        setOpenSubMenu(null);
       }
     };
     const handleEscape = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && openMenu !== null) {
         e.stopPropagation();
         setOpenMenu(null);
+        setOpenSubMenu(null);
       }
     };
 
@@ -122,11 +200,13 @@ export const MenuBar: React.FC<MenuBarProps> = ({
   }, [openMenu]);
 
   const toggleMenu = (key: TopMenuKey) => {
+    setOpenSubMenu(null);
     setOpenMenu(prev => (prev === key ? null : key));
   };
 
   const handleHoverSwitch = (key: TopMenuKey) => {
     if (openMenu && openMenu !== key) {
+      setOpenSubMenu(null);
       setOpenMenu(key);
     }
   };
@@ -138,6 +218,7 @@ export const MenuBar: React.FC<MenuBarProps> = ({
     (isActiveFileUntitled || (!isReadOnly && canSave));
   const canSaveAsCurrentFile = hasActiveFile && isActiveFileLoaded && !isSaving;
   const canSaveAllFiles = dirtyFilesCount > 0 && !isSaving && !isReadOnly && canSave;
+  const canModifyText = hasActiveTextEditor && !isReadOnly;
 
   const menuButtonClass = (key: TopMenuKey) =>
     `px-2.5 py-1 rounded text-xs font-medium transition ${
@@ -145,6 +226,17 @@ export const MenuBar: React.FC<MenuBarProps> = ({
         ? 'bg-blue-600 text-white'
         : 'hover:bg-slate-200 dark:hover:bg-zinc-800 text-slate-800 dark:text-zinc-200'
     }`;
+
+  const itemClass =
+    'w-full px-3 py-1.5 text-left flex items-center justify-between gap-3 hover:bg-blue-50 dark:hover:bg-blue-950/60 hover:text-blue-700 dark:hover:text-blue-300 text-xs transition disabled:opacity-40 disabled:pointer-events-none';
+
+  const dangerItemClass =
+    'w-full px-3 py-1.5 text-left flex items-center justify-between gap-3 hover:bg-red-50 dark:hover:bg-red-950/50 hover:text-red-700 dark:hover:text-red-300 text-xs transition disabled:opacity-40 disabled:pointer-events-none';
+
+  const kbdBadge = (label: string) =>
+    label ? (
+      <kbd className="text-[10px] font-mono text-slate-400 dark:text-zinc-500 shrink-0">{label}</kbd>
+    ) : null;
 
   return (
     <nav
@@ -166,131 +258,298 @@ export const MenuBar: React.FC<MenuBarProps> = ({
 
           {openMenu === 'file' && (
             <div className="absolute left-0 top-full mt-0.5 w-64 rounded-md border border-slate-200 dark:border-zinc-700 bg-white dark:bg-[#1f1f23] shadow-xl py-1 z-50">
-              <button
-                type="button"
-                onClick={() => {
-                  setOpenMenu(null);
-                  onNewFile();
-                }}
-                className="w-full px-3 py-1.5 text-left flex items-center justify-between hover:bg-blue-50 dark:hover:bg-blue-950/60 hover:text-blue-700 dark:hover:text-blue-300 text-xs transition"
+              {/* File -> New > submenu */}
+              <div
+                className="relative"
+                onMouseEnter={() => setOpenSubMenu('file-new')}
               >
-                <span className="flex items-center gap-2">
-                  <FilePlus className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
-                  <span>New File</span>
-                </span>
-                <kbd className="text-[10px] font-mono text-slate-400 dark:text-zinc-500">
-                  Alt+N
-                </kbd>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  setOpenMenu(null);
-                  onOpenQuickOpen();
-                }}
-                className="w-full px-3 py-1.5 text-left flex items-center justify-between hover:bg-blue-50 dark:hover:bg-blue-950/60 hover:text-blue-700 dark:hover:text-blue-300 text-xs transition"
-              >
-                <span className="flex items-center gap-2">
-                  <Search className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-                  <span>Quick Open...</span>
-                </span>
-                <kbd className="text-[10px] font-mono text-slate-400 dark:text-zinc-500">Ctrl+P</kbd>
-              </button>
-
-              <div className="my-1 border-t border-slate-200 dark:border-zinc-700/80" />
-
-              <button
-                type="button"
-                disabled={!canSaveCurrentFile}
-                onClick={() => {
-                  setOpenMenu(null);
-                  onSaveCurrent();
-                }}
-                className="w-full px-3 py-1.5 text-left flex items-center justify-between hover:bg-blue-50 dark:hover:bg-blue-950/60 hover:text-blue-700 dark:hover:text-blue-300 text-xs transition disabled:opacity-40 disabled:pointer-events-none"
-              >
-                <span className="flex items-center gap-2">
-                  <Save className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
-                  <span>{isSaving ? 'Saving...' : 'Save'}</span>
-                </span>
-                <kbd className="text-[10px] font-mono text-slate-400 dark:text-zinc-500">Ctrl+S</kbd>
-              </button>
-
-              <button
-                type="button"
-                disabled={!canSaveAsCurrentFile}
-                onClick={() => {
-                  setOpenMenu(null);
-                  onSaveAs();
-                }}
-                className="w-full px-3 py-1.5 text-left flex items-center justify-between hover:bg-blue-50 dark:hover:bg-blue-950/60 hover:text-blue-700 dark:hover:text-blue-300 text-xs transition disabled:opacity-40 disabled:pointer-events-none"
-              >
-                <span className="flex items-center gap-2">
-                  <SaveAll className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-                  <span>Save As...</span>
-                </span>
-                <kbd className="text-[10px] font-mono text-slate-400 dark:text-zinc-500">
-                  Ctrl+Shift+S
-                </kbd>
-              </button>
-
-              <button
-                type="button"
-                disabled={!canSaveAllFiles}
-                onClick={() => {
-                  setOpenMenu(null);
-                  onSaveAll();
-                }}
-                className="w-full px-3 py-1.5 text-left flex items-center justify-between hover:bg-blue-50 dark:hover:bg-blue-950/60 hover:text-blue-700 dark:hover:text-blue-300 text-xs transition disabled:opacity-40 disabled:pointer-events-none"
-              >
-                <span className="flex items-center gap-2">
-                  <Cloud className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-                  <span>Save All</span>
-                </span>
-                {dirtyFilesCount > 0 && !isReadOnly && (
-                  <span className="px-1.5 py-0.2 rounded-full bg-blue-600 text-white font-semibold text-[10px]">
-                    {dirtyFilesCount}
+                <button
+                  type="button"
+                  onClick={() =>
+                    setOpenSubMenu(prev => (prev === 'file-new' ? null : 'file-new'))
+                  }
+                  className={`${itemClass} ${
+                    openSubMenu === 'file-new'
+                      ? 'bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300'
+                      : ''
+                  }`}
+                >
+                  <span className="flex items-center gap-2">
+                    <FilePlus className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                    <span>New</span>
                   </span>
+                  <ChevronRight className="w-3.5 h-3.5 text-slate-400 dark:text-zinc-500" />
+                </button>
+
+                {openSubMenu === 'file-new' && (
+                  <div className="absolute left-full top-0 ml-0.5 w-60 rounded-md border border-slate-200 dark:border-zinc-700 bg-white dark:bg-[#1f1f23] shadow-xl py-1 z-50">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        closeAllMenus();
+                        onNewTextFile();
+                      }}
+                      className={itemClass}
+                    >
+                      <span className="flex items-center gap-2">
+                        <FileText className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                        <span>Text file</span>
+                      </span>
+                      {kbdBadge(shortcutFor('file.newText'))}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        closeAllMenus();
+                        onNewMarkdownFile();
+                      }}
+                      className={itemClass}
+                    >
+                      <span className="flex items-center gap-2">
+                        <FileCode className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                        <span>Markdown file</span>
+                      </span>
+                      {kbdBadge(shortcutFor('file.newMarkdown'))}
+                    </button>
+                  </div>
                 )}
+              </div>
+
+              {/* Tab management */}
+              <button
+                type="button"
+                onMouseEnter={() => setOpenSubMenu(null)}
+                onClick={() => {
+                  closeAllMenus();
+                  onNewTab();
+                }}
+                className={itemClass}
+              >
+                <span className="flex items-center gap-2">
+                  <FilePlus className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                  <span>New tab</span>
+                </span>
+                {kbdBadge(shortcutFor('file.newTab'))}
               </button>
 
-              <div className="my-1 border-t border-slate-200 dark:border-zinc-700/80" />
-
-              {/* Explicit tab-closing actions (never triggered automatically on drive switches) */}
               <button
                 type="button"
                 disabled={!hasActiveTab}
+                onMouseEnter={() => setOpenSubMenu(null)}
                 onClick={() => {
-                  setOpenMenu(null);
+                  closeAllMenus();
                   onCloseActiveTab();
                 }}
-                className="w-full px-3 py-1.5 text-left flex items-center justify-between hover:bg-red-50 dark:hover:bg-red-950/50 hover:text-red-700 dark:hover:text-red-300 text-xs transition disabled:opacity-40 disabled:pointer-events-none"
+                title="Close active tab (also Alt+T W)"
+                className={dangerItemClass}
               >
                 <span className="flex items-center gap-2">
                   <X className="w-3.5 h-3.5 text-red-600 dark:text-red-400" />
-                  <span>Close Tab</span>
+                  <span>Close tab</span>
                 </span>
-                <kbd className="text-[10px] font-mono text-slate-400 dark:text-zinc-500">Ctrl+W</kbd>
+                {kbdBadge(shortcutFor('file.closeTab'))}
               </button>
 
               <button
                 type="button"
                 disabled={openTabsCount === 0}
+                onMouseEnter={() => setOpenSubMenu(null)}
                 onClick={() => {
-                  setOpenMenu(null);
+                  closeAllMenus();
                   onCloseAllTabs();
                 }}
-                className="w-full px-3 py-1.5 text-left flex items-center justify-between hover:bg-red-50 dark:hover:bg-red-950/50 hover:text-red-700 dark:hover:text-red-300 text-xs transition disabled:opacity-40 disabled:pointer-events-none"
+                title="Close all open tabs (also Alt+T Q)"
+                className={dangerItemClass}
               >
                 <span className="flex items-center gap-2">
                   <XCircle className="w-3.5 h-3.5 text-red-600 dark:text-red-400" />
-                  <span>Close All Tabs</span>
+                  <span>Close all tabs</span>
                 </span>
-                {openTabsCount > 0 && (
-                  <span className="text-[10px] font-mono text-slate-400 dark:text-zinc-500">
-                    {openTabsCount}
+                <span className="flex items-center gap-1.5">
+                  {openTabsCount > 0 && (
+                    <span className="text-[10px] font-mono text-slate-400 dark:text-zinc-500">
+                      ({openTabsCount})
+                    </span>
+                  )}
+                  {kbdBadge(shortcutFor('file.closeAllTabs'))}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                disabled={closedTabsCount === 0}
+                onMouseEnter={() => setOpenSubMenu(null)}
+                onClick={() => {
+                  closeAllMenus();
+                  onUndoCloseTab();
+                }}
+                className={itemClass}
+              >
+                <span className="flex items-center gap-2">
+                  <RotateCcw className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                  <span>Undo close tab</span>
+                </span>
+                {kbdBadge(shortcutFor('file.undoCloseTab'))}
+              </button>
+
+              <div className="my-1 border-t border-slate-200 dark:border-zinc-700/80" />
+
+              {/* Open & Open Drive */}
+              <button
+                type="button"
+                onMouseEnter={() => setOpenSubMenu(null)}
+                onClick={() => {
+                  closeAllMenus();
+                  onOpenCloudFileModal();
+                }}
+                className={itemClass}
+              >
+                <span className="flex items-center gap-2">
+                  <FolderOpen className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                  <span>Open...</span>
+                </span>
+                {kbdBadge(shortcutFor('file.open'))}
+              </button>
+
+              <button
+                type="button"
+                onMouseEnter={() => setOpenSubMenu(null)}
+                onClick={() => {
+                  closeAllMenus();
+                  onOpenQuickOpen();
+                }}
+                className={itemClass}
+              >
+                <span className="flex items-center gap-2">
+                  <Search className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                  <span>Quick Open...</span>
+                </span>
+                {kbdBadge(shortcutFor('file.quickOpen'))}
+              </button>
+
+              {/* File -> Open Drive > submenu */}
+              <div
+                className="relative"
+                onMouseEnter={() => setOpenSubMenu('file-open-drive')}
+              >
+                <button
+                  type="button"
+                  onClick={() =>
+                    setOpenSubMenu(prev =>
+                      prev === 'file-open-drive' ? null : 'file-open-drive'
+                    )
+                  }
+                  className={`${itemClass} ${
+                    openSubMenu === 'file-open-drive'
+                      ? 'bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300'
+                      : ''
+                  }`}
+                >
+                  <span className="flex items-center gap-2">
+                    <HardDrive className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                    <span>Open Drive</span>
                   </span>
+                  <ChevronRight className="w-3.5 h-3.5 text-slate-400 dark:text-zinc-500" />
+                </button>
+
+                {openSubMenu === 'file-open-drive' && (
+                  <div className="absolute left-full top-0 ml-0.5 w-60 rounded-md border border-slate-200 dark:border-zinc-700 bg-white dark:bg-[#1f1f23] shadow-xl py-1 z-50">
+                    {STANDARD_DRIVES.map(drive => {
+                      const driveInfo = drives?.[drive.key];
+                      const isConnected = isBridgeConnected && Boolean(driveInfo?.connected);
+                      return (
+                        <button
+                          key={drive.key}
+                          type="button"
+                          onClick={() => {
+                            closeAllMenus();
+                            onOpenDrive(drive.key);
+                          }}
+                          className={itemClass}
+                          title={
+                            isConnected
+                              ? `Switch Explorer to ${drive.label}`
+                              : `${drive.label} (${isBridgeConnected ? 'not connected' : 'bridge offline'})`
+                          }
+                        >
+                          <span className="flex items-center gap-2">
+                            <span
+                              className={`w-2 h-2 rounded-full shrink-0 ${
+                                isConnected
+                                  ? 'bg-emerald-500 dark:bg-emerald-400'
+                                  : 'bg-slate-300 dark:bg-zinc-600'
+                              }`}
+                            />
+                            <span>{drive.label}</span>
+                          </span>
+                          {kbdBadge(shortcutFor(drive.commandId))}
+                        </button>
+                      );
+                    })}
+                  </div>
                 )}
+              </div>
+
+              <div className="my-1 border-t border-slate-200 dark:border-zinc-700/80" />
+
+              {/* Save operations */}
+              <button
+                type="button"
+                disabled={!canSaveCurrentFile}
+                onMouseEnter={() => setOpenSubMenu(null)}
+                onClick={() => {
+                  closeAllMenus();
+                  onSaveCurrent();
+                }}
+                className={itemClass}
+              >
+                <span className="flex items-center gap-2">
+                  <Save className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                  <span>{isSaving ? 'Saving...' : 'Save'}</span>
+                </span>
+                {kbdBadge(shortcutFor('file.save'))}
+              </button>
+
+              <button
+                type="button"
+                disabled={!canSaveAsCurrentFile}
+                onMouseEnter={() => setOpenSubMenu(null)}
+                onClick={() => {
+                  closeAllMenus();
+                  onSaveAs();
+                }}
+                className={itemClass}
+              >
+                <span className="flex items-center gap-2">
+                  <SaveAll className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                  <span>Save As...</span>
+                </span>
+                {kbdBadge(shortcutFor('file.saveAs'))}
+              </button>
+
+              <button
+                type="button"
+                disabled={!canSaveAllFiles}
+                onMouseEnter={() => setOpenSubMenu(null)}
+                onClick={() => {
+                  closeAllMenus();
+                  onSaveAll();
+                }}
+                className={itemClass}
+              >
+                <span className="flex items-center gap-2">
+                  <Cloud className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                  <span>Save All</span>
+                </span>
+                <span className="flex items-center gap-1.5">
+                  {dirtyFilesCount > 0 && !isReadOnly && (
+                    <span className="px-1.5 py-0.2 rounded-full bg-blue-600 text-white font-semibold text-[10px]">
+                      {dirtyFilesCount}
+                    </span>
+                  )}
+                  {kbdBadge(shortcutFor('file.saveAll'))}
+                </span>
               </button>
             </div>
           )}
@@ -308,20 +567,138 @@ export const MenuBar: React.FC<MenuBarProps> = ({
           </button>
 
           {openMenu === 'edit' && (
-            <div className="absolute left-0 top-full mt-0.5 w-56 rounded-md border border-slate-200 dark:border-zinc-700 bg-white dark:bg-[#1f1f23] shadow-xl py-1 z-50">
+            <div className="absolute left-0 top-full mt-0.5 w-60 rounded-md border border-slate-200 dark:border-zinc-700 bg-white dark:bg-[#1f1f23] shadow-xl py-1 z-50">
+              <button
+                type="button"
+                disabled={!canModifyText}
+                onClick={() => {
+                  closeAllMenus();
+                  onEditAction('undo');
+                }}
+                className={itemClass}
+              >
+                <span className="flex items-center gap-2">
+                  <Undo2 className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                  <span>Undo</span>
+                </span>
+                {kbdBadge(shortcutFor('edit.undo'))}
+              </button>
+
+              <button
+                type="button"
+                disabled={!canModifyText}
+                onClick={() => {
+                  closeAllMenus();
+                  onEditAction('redo');
+                }}
+                className={itemClass}
+              >
+                <span className="flex items-center gap-2">
+                  <Redo2 className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                  <span>Redo</span>
+                </span>
+                {kbdBadge(shortcutFor('edit.redo'))}
+              </button>
+
+              <div className="my-1 border-t border-slate-200 dark:border-zinc-700/80" />
+
+              <button
+                type="button"
+                disabled={!canModifyText}
+                onClick={() => {
+                  closeAllMenus();
+                  onEditAction('cut');
+                }}
+                className={itemClass}
+              >
+                <span className="flex items-center gap-2">
+                  <Scissors className="w-3.5 h-3.5 text-red-600 dark:text-red-400" />
+                  <span>Cut</span>
+                </span>
+                {kbdBadge(shortcutFor('edit.cut'))}
+              </button>
+
+              <button
+                type="button"
+                disabled={!hasActiveTextEditor}
+                onClick={() => {
+                  closeAllMenus();
+                  onEditAction('copy');
+                }}
+                className={itemClass}
+              >
+                <span className="flex items-center gap-2">
+                  <Copy className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                  <span>Copy</span>
+                </span>
+                {kbdBadge(shortcutFor('edit.copy'))}
+              </button>
+
+              <button
+                type="button"
+                disabled={!canModifyText}
+                onClick={() => {
+                  closeAllMenus();
+                  onEditAction('paste');
+                }}
+                className={itemClass}
+              >
+                <span className="flex items-center gap-2">
+                  <ClipboardPaste className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                  <span>Paste</span>
+                </span>
+                {kbdBadge(shortcutFor('edit.paste'))}
+              </button>
+
+              <div className="my-1 border-t border-slate-200 dark:border-zinc-700/80" />
+
+              <button
+                type="button"
+                disabled={!hasActiveTextEditor}
+                onClick={() => {
+                  closeAllMenus();
+                  onEditAction('selectAll');
+                }}
+                className={itemClass}
+              >
+                <span className="flex items-center gap-2">
+                  <TextSelect className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                  <span>Select All</span>
+                </span>
+                {kbdBadge(shortcutFor('edit.selectAll'))}
+              </button>
+
+              <button
+                type="button"
+                disabled={!hasActiveTextEditor}
+                onClick={() => {
+                  closeAllMenus();
+                  onEditAction('invertSelection');
+                }}
+                className={itemClass}
+              >
+                <span className="flex items-center gap-2">
+                  <Contrast className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                  <span>Invert Selection</span>
+                </span>
+                {kbdBadge(shortcutFor('edit.invertSelection'))}
+              </button>
+
+              <div className="my-1 border-t border-slate-200 dark:border-zinc-700/80" />
+
               <button
                 type="button"
                 onClick={() => {
-                  setOpenMenu(null);
+                  closeAllMenus();
                   onOpenPreferences();
                 }}
-                className="w-full px-3 py-1.5 text-left flex items-center justify-between hover:bg-blue-50 dark:hover:bg-blue-950/60 hover:text-blue-700 dark:hover:text-blue-300 text-xs transition"
+                className={itemClass}
               >
                 <span className="flex items-center gap-2">
                   <SlidersHorizontal className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
                   <span>Preferences</span>
                 </span>
-                <kbd className="text-[10px] font-mono text-slate-400 dark:text-zinc-500">Ctrl+,</kbd>
+                {kbdBadge(shortcutFor('edit.preferences'))}
               </button>
             </div>
           )}
@@ -342,70 +719,158 @@ export const MenuBar: React.FC<MenuBarProps> = ({
             <div className="absolute left-0 top-full mt-0.5 w-64 rounded-md border border-slate-200 dark:border-zinc-700 bg-white dark:bg-[#1f1f23] shadow-xl py-1 z-50">
               <button
                 type="button"
+                onMouseEnter={() => setOpenSubMenu(null)}
                 onClick={() => {
-                  setOpenMenu(null);
-                  onToggleSidebar();
+                  closeAllMenus();
+                  onRefreshView();
                 }}
-                className="w-full px-3 py-1.5 text-left flex items-center justify-between hover:bg-blue-50 dark:hover:bg-blue-950/60 hover:text-blue-700 dark:hover:text-blue-300 text-xs transition"
+                className={itemClass}
               >
                 <span className="flex items-center gap-2">
-                  <PanelLeft className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
-                  <span>Primary Side Bar</span>
+                  <RefreshCw className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                  <span>Refresh</span>
                 </span>
-                <span className="flex items-center gap-2">
-                  <kbd className="text-[10px] font-mono text-slate-400 dark:text-zinc-500">Ctrl+B</kbd>
-                  {sidebarOpen && <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />}
-                </span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  setOpenMenu(null);
-                  onOpenSearch();
-                }}
-                className="w-full px-3 py-1.5 text-left flex items-center justify-between hover:bg-blue-50 dark:hover:bg-blue-950/60 hover:text-blue-700 dark:hover:text-blue-300 text-xs transition"
-              >
-                <span className="flex items-center gap-2">
-                  <FileSearch className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-                  <span>Search Workspace...</span>
-                </span>
-                <kbd className="text-[10px] font-mono text-slate-400 dark:text-zinc-500">
-                  Ctrl+Shift+F
-                </kbd>
+                {kbdBadge(shortcutFor('view.refresh'))}
               </button>
 
               <div className="my-1 border-t border-slate-200 dark:border-zinc-700/80" />
 
               <button
                 type="button"
+                onMouseEnter={() => setOpenSubMenu(null)}
                 onClick={() => {
-                  setOpenMenu(null);
+                  closeAllMenus();
+                  onToggleSidebar();
+                }}
+                className={itemClass}
+              >
+                <span className="flex items-center gap-2">
+                  <PanelLeft className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                  <span>Primary Side Bar</span>
+                </span>
+                <span className="flex items-center gap-2">
+                  {kbdBadge(shortcutFor('view.toggleSidebar'))}
+                  {sidebarOpen && <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onMouseEnter={() => setOpenSubMenu(null)}
+                onClick={() => {
+                  closeAllMenus();
+                  onOpenSearch();
+                }}
+                className={itemClass}
+              >
+                <span className="flex items-center gap-2">
+                  <FileSearch className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                  <span>Search Workspace...</span>
+                </span>
+                {kbdBadge(shortcutFor('view.searchWorkspace'))}
+              </button>
+
+              <div className="my-1 border-t border-slate-200 dark:border-zinc-700/80" />
+
+              <button
+                type="button"
+                onMouseEnter={() => setOpenSubMenu(null)}
+                onClick={() => {
+                  closeAllMenus();
                   onToggleWordWrap();
                 }}
-                className="w-full px-3 py-1.5 text-left flex items-center justify-between hover:bg-blue-50 dark:hover:bg-blue-950/60 hover:text-blue-700 dark:hover:text-blue-300 text-xs transition"
+                className={itemClass}
               >
                 <span className="flex items-center gap-2">
                   <WrapText className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
                   <span>Word Wrap</span>
                 </span>
-                {wordWrap && <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />}
+                <span className="flex items-center gap-2">
+                  {kbdBadge(shortcutFor('view.toggleWordWrap'))}
+                  {wordWrap && <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />}
+                </span>
               </button>
 
               <button
                 type="button"
+                onMouseEnter={() => setOpenSubMenu(null)}
                 onClick={() => {
-                  setOpenMenu(null);
+                  closeAllMenus();
                   onToggleMinimap();
                 }}
-                className="w-full px-3 py-1.5 text-left flex items-center justify-between hover:bg-blue-50 dark:hover:bg-blue-950/60 hover:text-blue-700 dark:hover:text-blue-300 text-xs transition"
+                className={itemClass}
               >
                 <span className="flex items-center gap-2">
                   <MapIcon className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
                   <span>Minimap</span>
                 </span>
-                {minimap && <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />}
+                <span className="flex items-center gap-2">
+                  {kbdBadge(shortcutFor('view.toggleMinimap'))}
+                  {minimap && <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />}
+                </span>
               </button>
+
+              <div className="my-1 border-t border-slate-200 dark:border-zinc-700/80" />
+
+              {/* View -> Shortcuts > submenu */}
+              <div
+                className="relative"
+                onMouseEnter={() => setOpenSubMenu('view-shortcuts')}
+              >
+                <button
+                  type="button"
+                  onClick={() =>
+                    setOpenSubMenu(prev =>
+                      prev === 'view-shortcuts' ? null : 'view-shortcuts'
+                    )
+                  }
+                  className={`${itemClass} ${
+                    openSubMenu === 'view-shortcuts'
+                      ? 'bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300'
+                      : ''
+                  }`}
+                >
+                  <span className="flex items-center gap-2">
+                    <Keyboard className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                    <span>Shortcuts</span>
+                  </span>
+                  <ChevronRight className="w-3.5 h-3.5 text-slate-400 dark:text-zinc-500" />
+                </button>
+
+                {openSubMenu === 'view-shortcuts' && (
+                  <div className="absolute left-full top-0 ml-0.5 w-60 rounded-md border border-slate-200 dark:border-zinc-700 bg-white dark:bg-[#1f1f23] shadow-xl py-1 z-50">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        closeAllMenus();
+                        onOpenSystemShortcuts();
+                      }}
+                      className={itemClass}
+                    >
+                      <span className="flex items-center gap-2">
+                        <Keyboard className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                        <span>System shortcuts</span>
+                      </span>
+                      {kbdBadge(shortcutFor('view.systemShortcuts'))}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        closeAllMenus();
+                        onOpenCustomShortcuts();
+                      }}
+                      className={itemClass}
+                    >
+                      <span className="flex items-center gap-2">
+                        <Sliders className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                        <span>Custom shortcuts</span>
+                      </span>
+                      {kbdBadge(shortcutFor('view.customShortcuts'))}
+                    </button>
+                  </div>
+                )}
+              </div>
             </div>
           )}
         </div>
@@ -422,28 +887,34 @@ export const MenuBar: React.FC<MenuBarProps> = ({
           </button>
 
           {openMenu === 'bridge' && (
-            <div className="absolute left-0 top-full mt-0.5 w-52 rounded-md border border-slate-200 dark:border-zinc-700 bg-white dark:bg-[#1f1f23] shadow-xl py-1 z-50">
+            <div className="absolute left-0 top-full mt-0.5 w-60 rounded-md border border-slate-200 dark:border-zinc-700 bg-white dark:bg-[#1f1f23] shadow-xl py-1 z-50">
               <button
                 type="button"
                 onClick={() => {
-                  setOpenMenu(null);
+                  closeAllMenus();
                   onOpenBridgeStatus();
                 }}
-                className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-blue-50 dark:hover:bg-blue-950/60 hover:text-blue-700 dark:hover:text-blue-300 text-xs transition"
+                className={itemClass}
               >
-                <Radio className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-                <span>Status</span>
+                <span className="flex items-center gap-2">
+                  <Radio className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                  <span>Status</span>
+                </span>
+                {kbdBadge(shortcutFor('bridge.status'))}
               </button>
               <button
                 type="button"
                 onClick={() => {
-                  setOpenMenu(null);
+                  closeAllMenus();
                   onOpenBridgeDebugger();
                 }}
-                className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-blue-50 dark:hover:bg-blue-950/60 hover:text-blue-700 dark:hover:text-blue-300 text-xs transition"
+                className={itemClass}
               >
-                <Bug className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
-                <span>Show Debugger</span>
+                <span className="flex items-center gap-2">
+                  <Bug className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                  <span>Show Interactions Log</span>
+                </span>
+                {kbdBadge(shortcutFor('bridge.interactionsLog'))}
               </button>
             </div>
           )}
@@ -461,17 +932,20 @@ export const MenuBar: React.FC<MenuBarProps> = ({
           </button>
 
           {openMenu === 'help' && (
-            <div className="absolute left-0 top-full mt-0.5 w-56 rounded-md border border-slate-200 dark:border-zinc-700 bg-white dark:bg-[#1f1f23] shadow-xl py-1 z-50">
+            <div className="absolute left-0 top-full mt-0.5 w-60 rounded-md border border-slate-200 dark:border-zinc-700 bg-white dark:bg-[#1f1f23] shadow-xl py-1 z-50">
               <button
                 type="button"
                 onClick={() => {
-                  setOpenMenu(null);
-                  onOpenShortcuts();
+                  closeAllMenus();
+                  onOpenBridgeDocs();
                 }}
-                className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-blue-50 dark:hover:bg-blue-950/60 hover:text-blue-700 dark:hover:text-blue-300 text-xs transition"
+                className={itemClass}
               >
-                <BookOpen className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-                <span>Shortcuts and Docs</span>
+                <span className="flex items-center gap-2">
+                  <BookOpen className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                  <span>Bridge Documentation</span>
+                </span>
+                {kbdBadge(shortcutFor('help.bridgeDocs'))}
               </button>
 
               <div className="my-1 border-t border-slate-200 dark:border-zinc-700/80" />
@@ -479,13 +953,16 @@ export const MenuBar: React.FC<MenuBarProps> = ({
               <button
                 type="button"
                 onClick={() => {
-                  setOpenMenu(null);
+                  closeAllMenus();
                   onOpenAbout();
                 }}
-                className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-blue-50 dark:hover:bg-blue-950/60 hover:text-blue-700 dark:hover:text-blue-300 text-xs transition"
+                className={itemClass}
               >
-                <Info className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
-                <span>About</span>
+                <span className="flex items-center gap-2">
+                  <Info className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                  <span>About</span>
+                </span>
+                {kbdBadge(shortcutFor('help.about'))}
               </button>
             </div>
           )}
@@ -497,10 +974,10 @@ export const MenuBar: React.FC<MenuBarProps> = ({
         <button
           type="button"
           onClick={() => {
-            setOpenMenu(null);
+            closeAllMenus();
             onOpenCommandPalette();
           }}
-          title="Open Command Palette (Ctrl+Shift+P / F1)"
+          title={`Open Command Palette (${shortcutFor('view.commandPalette') || 'F1'})`}
           className="w-full max-w-md h-6 px-3 rounded-md bg-white dark:bg-[#1e1e23] hover:bg-slate-50 dark:hover:bg-[#25252b] border border-slate-300 dark:border-zinc-700/80 hover:border-blue-500/70 text-slate-600 dark:text-zinc-400 flex items-center justify-between gap-2 text-[11.5px] transition shadow-2xs"
         >
           <span className="flex items-center gap-2 truncate">
@@ -513,7 +990,7 @@ export const MenuBar: React.FC<MenuBarProps> = ({
             </span>
           </span>
           <kbd className="hidden md:inline-block text-[10px] font-mono px-1.5 py-0.2 rounded bg-slate-100 dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700 text-slate-500 dark:text-zinc-400 shrink-0">
-            Ctrl+Shift+P
+            {shortcutFor('view.commandPalette') || 'F1'}
           </kbd>
         </button>
       </div>

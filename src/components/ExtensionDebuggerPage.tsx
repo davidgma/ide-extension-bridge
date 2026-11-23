@@ -148,7 +148,7 @@ export const ExtensionDebuggerPage: React.FC<ExtensionDebuggerPageProps> = ({
             <Bug className="w-4 h-4" />
           </div>
           <span className="font-bold text-slate-900 dark:text-white text-sm tracking-tight font-sans">
-            Extension Bridge Debugger (v{H2_PROTOCOL_VERSION})
+            Bridge Interactions Log (v{H2_PROTOCOL_VERSION})
           </span>
 
           <div

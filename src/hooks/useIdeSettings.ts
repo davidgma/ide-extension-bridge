@@ -68,6 +68,7 @@ export function createDefaultIdeSettings(date = new Date()): IdeSettings {
     directStartupDrive: '',
     knownBridgeDrives: [],
     monarchShortcutFolder: 'tmp',
+    customShortcuts: {},
   };
 }
 
@@ -188,6 +189,16 @@ export function normalizeIdeSettings(raw: unknown): IdeSettings {
       typeof input.monarchShortcutFolder === 'string'
         ? input.monarchShortcutFolder.trim().replace(/^\/+|\/+$/g, '')
         : defaults.monarchShortcutFolder,
+    customShortcuts:
+      input.customShortcuts &&
+      typeof input.customShortcuts === 'object' &&
+      !Array.isArray(input.customShortcuts)
+        ? Object.fromEntries(
+            Object.entries(input.customShortcuts).filter(
+              ([k, v]) => typeof k === 'string' && k.trim().length > 0 && typeof v === 'string'
+            )
+          )
+        : {},
   };
 }
 

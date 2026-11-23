@@ -157,8 +157,16 @@ export interface FileTreeNode {
 export const BRIDGE_STATUS_TAB_ID = '__bridge_status__' as const;
 export const BRIDGE_DEBUGGER_TAB_ID = '__bridge_debugger__' as const;
 export const PREFERENCES_TAB_ID = '__preferences__' as const;
+export const SYSTEM_SHORTCUTS_TAB_ID = '__system_shortcuts__' as const;
+export const CUSTOM_SHORTCUTS_TAB_ID = '__custom_shortcuts__' as const;
 
-export type OpenTabKind = 'file' | 'bridge-status' | 'bridge-debugger' | 'preferences';
+export type OpenTabKind =
+  | 'file'
+  | 'bridge-status'
+  | 'bridge-debugger'
+  | 'preferences'
+  | 'system-shortcuts'
+  | 'custom-shortcuts';
 
 export interface OpenTab {
   fileId: string;
@@ -316,5 +324,7 @@ export interface IdeSettings {
   knownBridgeDrives: string[];
   /** Default pCloud folder opened/selected when launched via the Clockie H2 "Monarch IDE" shortcut */
   monarchShortcutFolder: string;
+  /** User-defined keyboard shortcut overrides keyed by command ID (e.g. { "file.save": "Alt+S" }) */
+  customShortcuts: Record<string, string>;
 }
 

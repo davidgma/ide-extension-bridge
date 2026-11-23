@@ -29,6 +29,8 @@ import {
   Radio,
   Bug,
   SlidersHorizontal,
+  Keyboard,
+  Sliders,
 } from 'lucide-react';
 import {
   getFileExtension,
@@ -44,6 +46,7 @@ interface TabsBarProps {
   openTabs: OpenTab[];
   activeTabId: string | null;
   files: CloudFile[];
+  closeTabShortcut?: string;
   onSelectTab: (fileId: string) => void;
   onCloseTab: (fileId: string, e?: React.MouseEvent) => void;
   onCloseAllTabs: () => void;
@@ -55,6 +58,7 @@ export const TabsBar: React.FC<TabsBarProps> = ({
   openTabs,
   activeTabId,
   files,
+  closeTabShortcut = 'Alt+T C',
   onSelectTab,
   onCloseTab,
   onCloseAllTabs,
@@ -89,6 +93,12 @@ export const TabsBar: React.FC<TabsBarProps> = ({
     }
     if (tab.kind === 'preferences') {
       return <SlidersHorizontal className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0" />;
+    }
+    if (tab.kind === 'system-shortcuts') {
+      return <Keyboard className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0" />;
+    }
+    if (tab.kind === 'custom-shortcuts') {
+      return <Sliders className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />;
     }
 
     const ext = getFileExtension(tab.title);
@@ -194,7 +204,7 @@ export const TabsBar: React.FC<TabsBarProps> = ({
                   className={`p-0.5 rounded hover:bg-slate-200 dark:hover:bg-zinc-700/80 hover:text-slate-900 dark:hover:text-white text-slate-400 dark:text-zinc-400 transition ${
                     isDirty ? 'hidden group-hover:block' : 'opacity-60 group-hover:opacity-100'
                   }`}
-                  title="Close tab (Ctrl+W)"
+                  title={closeTabShortcut ? `Close tab (${closeTabShortcut})` : 'Close tab'}
                 >
                   <X className="w-3.5 h-3.5" />
                 </button>

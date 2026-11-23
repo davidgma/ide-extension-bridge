@@ -40,6 +40,16 @@ import {
   X,
 } from 'lucide-react';
 
+export interface EditorActionHandle {
+  undo: () => boolean;
+  redo: () => boolean;
+  cut: () => Promise<boolean>;
+  copy: () => Promise<boolean>;
+  paste: () => Promise<'ok' | 'permission-denied' | 'no-editor'>;
+  selectAll: () => boolean;
+  invertSelection: () => boolean;
+}
+
 interface EditorAreaProps {
   activeFile: CloudFile | null;
   activeTab: OpenTab | undefined;
@@ -54,6 +64,12 @@ interface EditorAreaProps {
   bridgeStatusView?: React.ReactNode;
   bridgeDebuggerView?: React.ReactNode;
   preferencesView?: React.ReactNode;
+  systemShortcutsView?: React.ReactNode;
+  customShortcutsView?: React.ReactNode;
+  newFileShortcutLabel?: string;
+  quickOpenShortcutLabel?: string;
+  searchShortcutLabel?: string;
+  editorActionsRef?: React.MutableRefObject<EditorActionHandle | null>;
   onLoadSampleWorkspace?: () => void;
   onContentChange: (fileId: string, newContent: string) => void;
   onSaveFile: (file: CloudFile) => void;
@@ -86,6 +102,12 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
   bridgeStatusView,
   bridgeDebuggerView,
   preferencesView,
+  systemShortcutsView,
+  customShortcutsView,
+  newFileShortcutLabel = 'Alt+N T',
+  quickOpenShortcutLabel = 'Ctrl+P',
+  searchShortcutLabel = 'Ctrl+Shift+F',
+  editorActionsRef,
   onLoadSampleWorkspace,
   onContentChange,
   onSaveFile,
@@ -149,48 +171,8 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
         activeFileRef.current.externalVersion ?? 0;
     }
 
-    editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => {
-      if (activeFileRef.current) {
-        onSaveFileRef.current(activeFileRef.current);
-      }
-    });
-
-    editor.addCommand(
-      monaco.KeyMod.CtrlCmd | monaco.KeyMod.Shift | monaco.KeyCode.KeyS,
-      () => {
-        if (activeFileRef.current) {
-          onSaveAsFileRef.current?.(activeFileRef.current);
-        }
-      }
-    );
-
-    editor.addCommand(
-      monaco.KeyMod.CtrlCmd | monaco.KeyMod.Alt | monaco.KeyCode.KeyN,
-      () => {
-        if (activeFileRef.current) {
-          onSaveAsFileRef.current?.(activeFileRef.current);
-        }
-      }
-    );
-
-    editor.addCommand(monaco.KeyMod.Alt | monaco.KeyCode.KeyN, () => {
-      onNewFileRef.current?.();
-    });
-
-    editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyP, () => {
-      onOpenQuickOpenRef.current();
-    });
-
-    editor.addCommand(
-      monaco.KeyMod.CtrlCmd | monaco.KeyMod.Shift | monaco.KeyCode.KeyP,
-      () => {
-        onOpenCommandPaletteRef.current?.();
-      }
-    );
-
-    editor.addCommand(monaco.KeyCode.F1, () => {
-      onOpenCommandPaletteRef.current?.();
-    });
+    // Global IDE shortcuts & two-key chords are handled by App's capture-phase shortcut engine
+    // so custom shortcuts and Alt-chords always take precedence without double-firing.
 
     editor.onDidChangeCursorPosition(e => {
       onCursorChangeRef.current({ line: e.position.lineNumber, col: e.position.column }, 0);
@@ -273,7 +255,178 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
     return () => window.clearTimeout(timer);
   }, [focusTrigger, activeFile?.id]);
 
-  // Render full-page Extension Bridge & Preferences views when selected as tabs
+  // Expose imperative Monaco edit actions (Undo, Redo, Cut, Copy, Paste, Select All, Invert Selection)
+  useEffect(() => {
+    if (!editorActionsRef) return;
+
+    const getActiveEditor = () => {
+      const editor = editorRef.current;
+      if (!editor) return null;
+      const model = editor.getModel?.();
+      if (!model) return null;
+      return { editor, model };
+    };
+
+    editorActionsRef.current = {
+      undo: () => {
+        const ctx = getActiveEditor();
+        if (!ctx) return false;
+        ctx.editor.focus();
+        ctx.editor.trigger('menu', 'undo', null);
+        return true;
+      },
+      redo: () => {
+        const ctx = getActiveEditor();
+        if (!ctx) return false;
+        ctx.editor.focus();
+        ctx.editor.trigger('menu', 'redo', null);
+        return true;
+      },
+      cut: async () => {
+        const ctx = getActiveEditor();
+        if (!ctx) return false;
+        ctx.editor.focus();
+        const selections = ctx.editor.getSelections?.() || [];
+        const selectedTexts = selections
+          .map((sel: any) => ctx.model.getValueInRange(sel))
+          .filter((t: string) => t.length > 0);
+        if (selectedTexts.length > 0) {
+          try {
+            await navigator.clipboard.writeText(selectedTexts.join('\n'));
+          } catch {
+            // Fallback to Monaco's clipboard action
+            ctx.editor.trigger('menu', 'editor.action.clipboardCutAction', null);
+            return true;
+          }
+          ctx.editor.executeEdits(
+            'menu-cut',
+            selections
+              .filter((sel: any) => !sel.isEmpty())
+              .map((sel: any) => ({ range: sel, text: '', forceMoveMarkers: true }))
+          );
+        }
+        return true;
+      },
+      copy: async () => {
+        const ctx = getActiveEditor();
+        if (!ctx) return false;
+        ctx.editor.focus();
+        const selections = ctx.editor.getSelections?.() || [];
+        const selectedTexts = selections
+          .map((sel: any) => ctx.model.getValueInRange(sel))
+          .filter((t: string) => t.length > 0);
+        if (selectedTexts.length > 0) {
+          try {
+            await navigator.clipboard.writeText(selectedTexts.join('\n'));
+          } catch {
+            ctx.editor.trigger('menu', 'editor.action.clipboardCopyAction', null);
+          }
+        }
+        return true;
+      },
+      paste: async () => {
+        const ctx = getActiveEditor();
+        if (!ctx) return 'no-editor';
+        ctx.editor.focus();
+        try {
+          const text = await navigator.clipboard.readText();
+          const selections = ctx.editor.getSelections?.() || [];
+          if (selections.length > 0) {
+            ctx.editor.executeEdits(
+              'menu-paste',
+              selections.map((sel: any) => ({ range: sel, text, forceMoveMarkers: true }))
+            );
+          }
+          return 'ok';
+        } catch {
+          return 'permission-denied';
+        }
+      },
+      selectAll: () => {
+        const ctx = getActiveEditor();
+        if (!ctx) return false;
+        ctx.editor.focus();
+        const fullRange = ctx.model.getFullModelRange();
+        ctx.editor.setSelection(fullRange);
+        return true;
+      },
+      invertSelection: () => {
+        const ctx = getActiveEditor();
+        if (!ctx || !monacoRef.current) return false;
+        const { editor, model } = ctx;
+        const monaco = monacoRef.current;
+        editor.focus();
+
+        const fullLength = model.getValueLength();
+        if (fullLength === 0) return true;
+
+        const rawSelections = editor.getSelections?.() || [];
+        const intervals: Array<[number, number]> = rawSelections
+          .map((sel: any) => {
+            const start = model.getOffsetAt(sel.getStartPosition());
+            const end = model.getOffsetAt(sel.getEndPosition());
+            return start <= end ? ([start, end] as [number, number]) : ([end, start] as [number, number]);
+          })
+          .filter(([start, end]: [number, number]) => end > start)
+          .sort((a: [number, number], b: [number, number]) => a[0] - b[0]);
+
+        // If nothing is selected, inverting selects the entire document
+        if (intervals.length === 0) {
+          editor.setSelection(model.getFullModelRange());
+          return true;
+        }
+
+        // Merge overlapping/adjacent selected spans
+        const merged: Array<[number, number]> = [];
+        for (const [start, end] of intervals) {
+          if (merged.length === 0 || start > merged[merged.length - 1][1]) {
+            merged.push([start, end]);
+          } else {
+            merged[merged.length - 1][1] = Math.max(merged[merged.length - 1][1], end);
+          }
+        }
+
+        // Compute complement ranges across [0, fullLength]
+        const complement: Array<[number, number]> = [];
+        let cursor = 0;
+        for (const [start, end] of merged) {
+          if (start > cursor) {
+            complement.push([cursor, start]);
+          }
+          cursor = Math.max(cursor, end);
+        }
+        if (cursor < fullLength) {
+          complement.push([cursor, fullLength]);
+        }
+
+        // If the entire document was selected, collapse selection to start
+        if (complement.length === 0) {
+          editor.setSelection(new monaco.Selection(1, 1, 1, 1));
+          return true;
+        }
+
+        const nextSelections = complement.map(([startOff, endOff]) => {
+          const startPos = model.getPositionAt(startOff);
+          const endPos = model.getPositionAt(endOff);
+          return new monaco.Selection(
+            startPos.lineNumber,
+            startPos.column,
+            endPos.lineNumber,
+            endPos.column
+          );
+        });
+        editor.setSelections(nextSelections);
+        editor.revealRangeInCenterIfOutsideViewport(nextSelections[0]);
+        return true;
+      },
+    };
+
+    return () => {
+      editorActionsRef.current = null;
+    };
+  }, [editorActionsRef, activeFile?.id, activeTab?.kind]);
+
+  // Render full-page Extension Bridge, Preferences & Shortcuts views when selected as tabs
   if (activeTab?.kind === 'bridge-status' && bridgeStatusView) {
     return <>{bridgeStatusView}</>;
   }
@@ -284,6 +437,14 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
 
   if (activeTab?.kind === 'preferences' && preferencesView) {
     return <>{preferencesView}</>;
+  }
+
+  if (activeTab?.kind === 'system-shortcuts' && systemShortcutsView) {
+    return <>{systemShortcutsView}</>;
+  }
+
+  if (activeTab?.kind === 'custom-shortcuts' && customShortcutsView) {
+    return <>{customShortcutsView}</>;
   }
 
   // Welcome Hero when no file or virtual tab is open
@@ -317,7 +478,7 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
                 <span>New File</span>
               </div>
               <div className="text-[11px] text-slate-500 dark:text-zinc-500 mt-1 font-mono">
-                Alt+N
+                {newFileShortcutLabel || 'Alt+N T'}
               </div>
             </button>
 
@@ -330,7 +491,9 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
                 <Search className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
                 <span>Quick Open</span>
               </div>
-              <div className="text-[11px] text-slate-500 dark:text-zinc-500 mt-1 font-mono">Ctrl+P</div>
+              <div className="text-[11px] text-slate-500 dark:text-zinc-500 mt-1 font-mono">
+                {quickOpenShortcutLabel || 'Ctrl+P'}
+              </div>
             </button>
 
             <button
@@ -343,7 +506,7 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
                 <span>Search Workspace</span>
               </div>
               <div className="text-[11px] text-slate-500 dark:text-zinc-500 mt-1 font-mono font-normal">
-                Ctrl+Shift+F
+                {searchShortcutLabel || 'Ctrl+Shift+F'}
               </div>
             </button>
           </div>
