@@ -10,10 +10,12 @@
  * - Real-time file & folder observation (H2_OBSERVE_FILE / H2_OBSERVE_FOLDER / H2_UNOBSERVE)
  *   with live push listeners (H2_FILE_CHANGED_EVENT / H2_FOLDER_CHANGED_EVENT)
  * - Dedicated folder ops, same-drive native moves, and clean disconnect.
+ * - Automatic one-shot session recovery if a sessionId expires (e.g. after tab prerender swap or MV3 SW restart).
  *
  * Official Documentation:
  * - Window.postMessage: https://developer.mozilla.org/en-US/docs/Web/API/Window/postMessage
  * - Window.sessionStorage: https://developer.mozilla.org/en-US/docs/Web/API/Window/sessionStorage
+ * - Speculation Rules / Prerendering API: https://developer.mozilla.org/en-US/docs/Web/API/Document/prerendering
  * - Base64 / Uint8Array Encoding: https://developer.mozilla.org/en-US/docs/Glossary/Base64
  */
 
@@ -461,6 +463,27 @@ export interface H2BridgeLoggerHooks {
   onOutgoing?: (type: string, envelope: H2BaseEnvelope & Record<string, any>) => void;
   onIncoming?: (type: string, envelope: any, roundtripMs?: number) => void;
   onTimeout?: (type: string, requestId: string, errorMessage: string) => void;
+  /** Invoked after an automatic one-shot silent H2_CONNECT_REQ recovers an expired sessionId */
+  onSessionRecovered?: (res: H2ConnectRes, expiredSessionId: string | null) => void;
+}
+
+/**
+ * Returns true when an extension error indicates the bound bridge sessionId is unknown or expired
+ * (for example after a Chrome omnibox prerender tab swap or an MV3 service worker restart).
+ */
+export function isSessionExpiredError(err: unknown): boolean {
+  if (!(err instanceof H2BridgeError)) return false;
+  const code = (err.reasonCode || '').toUpperCase();
+  if (
+    code === 'SESSION_EXPIRED' ||
+    code === 'UNKNOWN_SESSION' ||
+    code === 'INVALID_SESSION'
+  ) {
+    return true;
+  }
+  return /unknown or expired bridge sessionid|session.*expired|unknown.*session/i.test(
+    err.message || ''
+  );
 }
 
 /**
@@ -471,6 +494,9 @@ export class H2BridgeClient {
   public readonly storageKey: string;
   public sessionId: string | null = null;
   public sessionInfo: H2ConnectRes | null = null;
+  private _clientName = 'FreshFood Rocks - Monarch IDE';
+  /** Deduplicates concurrent session recoveries if multiple parallel requests fail at once */
+  private _recoveryPromise: Promise<H2ConnectRes> | null = null;
   private pending = new Map<
     string,
     {
@@ -611,7 +637,8 @@ export class H2BridgeClient {
     return requestId;
   }
 
-  public request<T = any>(
+  /** Sends a single postMessage request without automatic session retry */
+  private _sendRequest<T = any>(
     type: string,
     payload: Record<string, any> = {},
     timeoutMs = 60000
@@ -644,17 +671,85 @@ export class H2BridgeClient {
     });
   }
 
+  /**
+   * Silently mints a fresh bridge session via H2_CONNECT_REQ when an existing sessionId
+   * is rejected as unknown or expired. Concurrent callers share one in-flight recovery.
+   */
+  private _recoverSession(): Promise<H2ConnectRes> {
+    if (this._recoveryPromise) {
+      return this._recoveryPromise;
+    }
+
+    const expiredSessionId = this.sessionId;
+    this.sessionId = null;
+    try {
+      window.sessionStorage.removeItem(this.storageKey);
+    } catch {
+      // Ignore storage errors
+    }
+
+    const recovery = this.connect(this._clientName, { skipPreviousSessionId: true })
+      .then(res => {
+        if (res.success && res.sessionId) {
+          this.hooks.onSessionRecovered?.(res, expiredSessionId);
+          return res;
+        }
+        throw new H2BridgeError(res.error || 'Failed to recover bridge session', res.reasonCode || 'SESSION_EXPIRED');
+      })
+      .finally(() => {
+        if (this._recoveryPromise === recovery) {
+          this._recoveryPromise = null;
+        }
+      });
+
+    this._recoveryPromise = recovery;
+    return recovery;
+  }
+
+  /**
+   * Sends a request and automatically performs a single silent reconnect + retry if Clockie H2
+   * responds with an unknown or expired sessionId.
+   */
+  public async request<T = any>(
+    type: string,
+    payload: Record<string, any> = {},
+    timeoutMs = 60000
+  ): Promise<T> {
+    try {
+      return await this._sendRequest<T>(type, payload, timeoutMs);
+    } catch (err) {
+      const canAutoRecover =
+        type !== 'H2_CONNECT_REQ' &&
+        type !== 'H2_DISCONNECT_REQ' &&
+        isSessionExpiredError(err);
+
+      if (!canAutoRecover) {
+        throw err;
+      }
+
+      // Re-establish a fresh session once and transparently retry the original request
+      await this._recoverSession();
+      return await this._sendRequest<T>(type, payload, timeoutMs);
+    }
+  }
+
   /** Type 1a/1b: Unified v1.5 connection request (clean URL, per-tab sessionStorage) */
-  public async connect(clientName = 'FreshFood Rocks - Monarch IDE'): Promise<H2ConnectRes> {
+  public async connect(
+    clientName = 'FreshFood Rocks - Monarch IDE',
+    options: { skipPreviousSessionId?: boolean } = {}
+  ): Promise<H2ConnectRes> {
+    this._clientName = clientName;
     let previousSessionId: string | null = null;
     try {
-      previousSessionId = window.sessionStorage.getItem(this.storageKey);
+      if (!options.skipPreviousSessionId) {
+        previousSessionId = window.sessionStorage.getItem(this.storageKey);
+      }
       window.sessionStorage.removeItem(this.storageKey);
     } catch {
       previousSessionId = null;
     }
 
-    const res = await this.request<H2ConnectRes>(
+    const res = await this._sendRequest<H2ConnectRes>(
       'H2_CONNECT_REQ',
       {
         clientName,
@@ -1101,6 +1196,7 @@ export class H2BridgeClient {
   }
 
   public destroy(): void {
+    this._recoveryPromise = null;
     this._fileListeners.clear();
     this._folderListeners.clear();
     this.pending.forEach(entry => {

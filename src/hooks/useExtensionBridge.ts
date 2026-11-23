@@ -12,11 +12,14 @@
  * 7. Real-time file & folder observation (H2_OBSERVE_FILE / H2_OBSERVE_FOLDER / H2_UNOBSERVE)
  *    with unsolicited push events (H2_FILE_CHANGED_EVENT / H2_FOLDER_CHANGED_EVENT) and echo suppression.
  * 8. Clean teardown on pagehide and explicit disconnect (H2_UNOBSERVE_REQ + H2_DISCONNECT_REQ).
+ * 9. Chrome Omnibox Prerendering Guard (defers H2_CONNECT_REQ until document.prerendering === false)
+ *    plus transparent one-shot silent session recovery on unknown/expired sessionId.
  *
  * Official Documentation:
  * - React Hooks: https://react.dev/reference/react
  * - Window.postMessage: https://developer.mozilla.org/en-US/docs/Web/API/Window/postMessage
  * - Window.sessionStorage: https://developer.mozilla.org/en-US/docs/Web/API/Window/sessionStorage
+ * - Document.prerendering / prerenderingchange: https://developer.mozilla.org/en-US/docs/Web/API/Document/prerendering
  */
 
 import { useState, useEffect, useCallback, useRef } from 'react';
@@ -92,6 +95,17 @@ function estimatePayloadBytes(content: string, encoding: 'utf-8' | 'base64'): nu
     return Math.floor((clean.length * 3) / 4);
   }
   return new Blob([content]).size;
+}
+
+/**
+ * Returns true when Chrome is speculatively prerendering this page in the background
+ * (e.g. while typing ide.freshfood.rocks into a Ctrl+T omnibox before pressing Enter).
+ */
+function isDocumentPrerendering(): boolean {
+  return (
+    typeof document !== 'undefined' &&
+    Boolean((document as Document & { prerendering?: boolean }).prerendering)
+  );
 }
 
 interface UseExtensionBridgeProps {
@@ -564,6 +578,7 @@ export function useExtensionBridge({
       }
     }
     setActiveObservations([]);
+    statusRef.current = 'disconnected';
     setExtensionStatus('disconnected');
     setHandshakeInfo(null);
     setSessionId(null);
@@ -618,14 +633,17 @@ export function useExtensionBridge({
           launchedItemTypeOverride,
         });
       } catch (err: any) {
+        const errorMessage = err?.message || 'Tree request failed';
         logMessageRef.current(
           'event',
           'H2_WORKSPACE_TREE_ERROR',
-          { provider, driveRoot, basePath, error: err?.message || 'Tree request failed' },
+          { provider, driveRoot, basePath, error: errorMessage },
           'error',
           undefined,
           client.sessionId
         );
+        // Surface a brief toast only when the request still fails (including after any auto-recovery retry)
+        onStartupSkippedNoticeRef.current?.(`Could not load drive tree: ${errorMessage}`);
       }
     },
     [applyTreeResult]
@@ -659,6 +677,8 @@ export function useExtensionBridge({
       setActiveObservations([]);
       setConnectionError(null);
       setConnectionReasonCode(null);
+      // Update statusRef synchronously so a same-tick H2_BRIDGE_READY cannot trigger a duplicate connect
+      statusRef.current = 'connecting';
       setExtensionStatus('connecting');
       setSessionId(null);
 
@@ -693,6 +713,40 @@ export function useExtensionBridge({
             undefined,
             clientRef.current?.sessionId || null
           );
+        },
+        onSessionRecovered: (res, expiredSessionId) => {
+          // Silently sync React state with the freshly minted sessionId and record in Debugger
+          if (res.sessionId) {
+            statusRef.current = 'connected';
+            setExtensionStatus('connected');
+            setSessionId(res.sessionId);
+            setHandshakeInfo(prev =>
+              prev
+                ? {
+                    ...prev,
+                    sessionId: res.sessionId!,
+                    version: res.negotiatedVersion || prev.version,
+                    accessMode: res.accessMode || prev.accessMode,
+                    drives: res.drives || prev.drives,
+                    capabilities: res.capabilities || prev.capabilities,
+                    connectedAt: new Date().toLocaleTimeString(),
+                  }
+                : prev
+            );
+            logMessageRef.current(
+              'event',
+              'H2_SYSTEM_EVENT',
+              {
+                message:
+                  'Recovered expired bridge session silently via H2_CONNECT_REQ and retried request.',
+                expiredSessionId,
+                newSessionId: res.sessionId,
+              },
+              'received',
+              undefined,
+              res.sessionId
+            );
+          }
         },
       });
 
@@ -766,6 +820,7 @@ export function useExtensionBridge({
           const initialDriveRootActive =
             isMonarchShortcut || (isDirectMode && startupMode === 'single' && canLoadSingleDrive);
 
+          statusRef.current = 'connected';
           setExtensionStatus('connected');
           setSessionId(res.sessionId);
           setHandshakeInfo({
@@ -849,6 +904,7 @@ export function useExtensionBridge({
             onStartupSkippedNoticeRef.current?.(skipNotice);
           }
         } else {
+          statusRef.current = 'disconnected';
           setExtensionStatus('disconnected');
           setSessionId(null);
           setConnectionError(res.error || 'Connection refused');
@@ -857,6 +913,7 @@ export function useExtensionBridge({
         }
       } catch (err: any) {
         const reasonCode = err instanceof H2BridgeError ? err.reasonCode : null;
+        statusRef.current = 'disconnected';
         setExtensionStatus('disconnected');
         setSessionId(null);
 
@@ -881,15 +938,31 @@ export function useExtensionBridge({
     [requestWorkspaceTree]
   );
 
-  // Boot connect + listen for H2_BRIDGE_READY (document_start / DOMContentLoaded) + pagehide teardown
+  // Boot connect (deferred until Chrome prerendering activates) + H2_BRIDGE_READY + pagehide teardown
   useEffect(() => {
-    if (!hasBootedRef.current) {
+    const bootConnectOnce = () => {
+      if (hasBootedRef.current) return;
       hasBootedRef.current = true;
       startBridge({ silentTimeout: true });
+    };
+
+    const handlePrerenderingChange = () => {
+      if (!isDocumentPrerendering()) {
+        bootConnectOnce();
+      }
+    };
+
+    if (isDocumentPrerendering()) {
+      // Wait until the user actually activates the prerendered tab (e.g. pressing Enter in Ctrl+T)
+      // so Clockie H2 binds the session to the real visible tabId rather than a temporary prerender frame.
+      document.addEventListener('prerenderingchange', handlePrerenderingChange, { once: true });
+    } else {
+      bootConnectOnce();
     }
 
     const handleReadyEvent = (event: MessageEvent) => {
       if (event.source !== window) return;
+      if (isDocumentPrerendering()) return;
       const d = event.data;
       if (
         d &&
@@ -904,6 +977,7 @@ export function useExtensionBridge({
           !manuallyDisconnectedRef.current &&
           !refusedReasonRef.current
         ) {
+          hasBootedRef.current = true;
           startBridge({ silentTimeout: true });
         }
       }
@@ -922,6 +996,7 @@ export function useExtensionBridge({
     window.addEventListener('pagehide', handlePageHide);
 
     return () => {
+      document.removeEventListener('prerenderingchange', handlePrerenderingChange);
       window.removeEventListener('message', handleReadyEvent);
       window.removeEventListener('pagehide', handlePageHide);
       if (clientRef.current) {

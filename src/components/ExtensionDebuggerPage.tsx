@@ -461,8 +461,7 @@ export const ExtensionDebuggerPage: React.FC<ExtensionDebuggerPageProps> = ({
             return (
               <div
                 key={msg.id}
-                onClick={() => toggleExpand(msg.id)}
-                className={`rounded border transition cursor-pointer text-[11px] ${
+                className={`rounded border transition text-[11px] ${
                   isError
                     ? 'bg-red-50/80 dark:bg-red-950/20 border-red-300 dark:border-red-500/40 hover:border-red-500 dark:hover:border-red-400'
                     : isPushEvent
@@ -472,7 +471,16 @@ export const ExtensionDebuggerPage: React.FC<ExtensionDebuggerPageProps> = ({
                     : 'bg-slate-50 dark:bg-zinc-900/50 border-slate-200 dark:border-zinc-800 hover:border-slate-300 dark:hover:border-zinc-700'
                 }`}
               >
-                <div className="flex items-center justify-between px-3 py-2 select-auto">
+                {/* Toggle expand/collapse only from the summary header row, never from the expanded JSON body */}
+                <div
+                  onClick={() => {
+                    // Preserve expansion if the user just dragged to highlight text for copying
+                    const selectedText = window.getSelection()?.toString();
+                    if (selectedText && selectedText.length > 0) return;
+                    toggleExpand(msg.id);
+                  }}
+                  className="flex items-center justify-between px-3 py-2 cursor-pointer select-auto"
+                >
                   <div className="flex items-center gap-2 truncate">
                     {isExpanded ? (
                       <ChevronDown className="w-3.5 h-3.5 text-slate-500 dark:text-zinc-400 shrink-0" />
