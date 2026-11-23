@@ -1,8 +1,9 @@
 /**
- * Core TypeScript definitions for Monarch IDE & Clockie H2 Bridge Protocol v1.5 (H2_CLOUD_BRIDGE).
- * Zero-URL session binding via per-tab sessionStorage, unified H2_CONNECT_REQ/RES startup,
- * real-time file/folder observation, optimistic concurrency (revision / expectedRevision),
- * lightweight stat, and binary Base64 transfer with 32 MB payload guard.
+ * Core TypeScript definitions for Monarch IDE & Clockie H2 Bridge Protocol v1.6 (H2_CLOUD_BRIDGE).
+ * Zero-URL session binding via per-tab sessionStorage, strict v1.6 startup with prerender-safe
+ * activation, MV3 session persistence, structured SESSION_EXPIRED recovery, real-time file/folder
+ * observation, optimistic concurrency (revision / expectedRevision), lightweight stat, and binary
+ * Base64 transfer with 32 MB payload guard.
  *
  * Official Documentation:
  * - TypeScript Handbook: https://www.typescriptlang.org/docs/
@@ -103,7 +104,7 @@ export interface CloudFile {
   parentId?: string;
   /** Parent folder relative path (e.g. "src" or "") */
   parentRelativePath?: string;
-  /** Provider-agnostic normalized revision string for v1.5 optimistic concurrency (expectedRevision) */
+  /** Provider-agnostic normalized revision string for v1.6 optimistic concurrency (expectedRevision) */
   revision?: string;
   /** File or folder name (e.g. "index.ts" or "Untitled-1") */
   name: string;
@@ -113,7 +114,7 @@ export interface CloudFile {
   content: string;
   /** Monotonic counter bumped only when content arrives from an external source (not local typing) */
   externalVersion?: number;
-  /** Non-destructive conflict / external modification banner info from v1.5 watch events or save conflicts */
+  /** Non-destructive conflict / external modification banner info from v1.6 watch events or save conflicts */
   externalChange?: ExternalChangeInfo | null;
   /** True when created via File -> New and not yet saved to any cloud drive */
   isUntitled?: boolean;

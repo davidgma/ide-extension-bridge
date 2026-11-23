@@ -25,7 +25,7 @@ import {
   Plug,
 } from 'lucide-react';
 import { BridgeMessage, ExtensionStatus, ExtensionHandshakeInfo } from '../types/ide';
-import { H2_SESSION_STORAGE_KEY } from '../utils/h2BridgeClient';
+import { H2_PROTOCOL_VERSION, H2_SESSION_STORAGE_KEY } from '../utils/h2BridgeClient';
 import { formatFileSize } from '../utils/fileSystem';
 
 interface ExtensionDebuggerPageProps {
@@ -80,7 +80,7 @@ export const ExtensionDebuggerPage: React.FC<ExtensionDebuggerPageProps> = ({
     const debugReport = {
       timestamp: new Date().toISOString(),
       protocol: 'H2_CLOUD_BRIDGE',
-      protocolVersion: '1.5',
+      protocolVersion: H2_PROTOCOL_VERSION,
       storageKey: H2_SESSION_STORAGE_KEY,
       sessionId,
       extensionStatus,
@@ -148,7 +148,7 @@ export const ExtensionDebuggerPage: React.FC<ExtensionDebuggerPageProps> = ({
             <Bug className="w-4 h-4" />
           </div>
           <span className="font-bold text-slate-900 dark:text-white text-sm tracking-tight font-sans">
-            Extension Bridge Debugger (v1.5)
+            Extension Bridge Debugger (v{H2_PROTOCOL_VERSION})
           </span>
 
           <div
@@ -272,7 +272,7 @@ export const ExtensionDebuggerPage: React.FC<ExtensionDebuggerPageProps> = ({
             type="button"
             onClick={onConnectBridge}
             className="flex items-center gap-1 px-2.5 py-1 rounded bg-blue-600 hover:bg-blue-500 text-white text-[11px] font-sans font-medium transition"
-            title="Send H2_CONNECT_REQ (Protocol v1.5)"
+            title={`Send H2_CONNECT_REQ (Protocol v${H2_PROTOCOL_VERSION})`}
           >
             <Plug className="w-3 h-3" />
             <span>Connect (H2_CONNECT_REQ)</span>
@@ -335,7 +335,7 @@ export const ExtensionDebuggerPage: React.FC<ExtensionDebuggerPageProps> = ({
             <div className="p-2 rounded bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800">
               <div className="text-slate-500 dark:text-zinc-500 text-[9.5px]">Protocol & Mode:</div>
               <div className="text-emerald-700 dark:text-emerald-300 font-semibold">
-                H2_CLOUD_BRIDGE v1.5 ({handshakeInfo?.sessionMode || 'unconnected'})
+                H2_CLOUD_BRIDGE v{H2_PROTOCOL_VERSION} ({handshakeInfo?.sessionMode || 'unconnected'})
               </div>
             </div>
 
@@ -426,7 +426,7 @@ export const ExtensionDebuggerPage: React.FC<ExtensionDebuggerPageProps> = ({
           <div className="p-12 text-center text-slate-500 dark:text-zinc-500 text-xs italic space-y-2">
             <div>No H2_CLOUD_BRIDGE communication logged yet.</div>
             <div className="text-[11px] text-slate-400 dark:text-zinc-600 font-mono">
-              Click Connect (H2_CONNECT_REQ) to start a v1.5 session over window.postMessage.
+              Click Connect (H2_CONNECT_REQ) to start a v{H2_PROTOCOL_VERSION} session over window.postMessage.
             </div>
           </div>
         ) : (

@@ -434,14 +434,14 @@ export const INITIAL_CLOUD_FILES: CloudFile[] = [
 
 Welcome to **Monarch IDE & Cloud Studio**, deployed at [ide.freshfood.rocks](https://ide.freshfood.rocks).
 
-This single-page cloud engineering environment connects to Chrome extensions implementing the **Clockie H2 Bridge Protocol v1.5 (\`H2_CLOUD_BRIDGE\`)**, using clean URLs with per-tab \`sessionStorage\` session binding.
+This single-page cloud engineering environment connects to Chrome extensions implementing the **Clockie H2 Bridge Protocol v1.6 (\`H2_CLOUD_BRIDGE\`)**, using clean URLs with per-tab \`sessionStorage\` session binding.
 
 ---
 
 ### Key Capabilities
 - **Monaco & Monarch Engine**: Rich syntax highlighting, custom token lexers, multi-theme engine, and minimap.
-- **H2 Bridge Protocol v1.5 (\`H2_CLOUD_BRIDGE\`)**:
-  - **Unified Connection (\`H2_CONNECT_REQ\`)**: Clean URLs with no hash/query session parameters; extension resolves tab-bound \`launched\` launches or mints \`direct\` sessions automatically.
+- **H2 Bridge Protocol v1.6 (\`H2_CLOUD_BRIDGE\`)**:
+  - **Prerender-Safe Unified Connection (\`H2_CONNECT_REQ\`)**: Clean URLs with no hash/query session parameters, MV3 session persistence across service worker restarts & tab swaps, and automatic direct-mode \`SESSION_EXPIRED\` recovery.
   - **Drive Root & Multi-Drive Switching**: Switch between connected drives (\`pcloud\`, \`gdrive\`, \`dropbox\`, \`local\`, \`all\`) or step out to \`driveRoot: true\` at any time.
   - **Real-Time Observation & Optimistic Concurrency**: Live \`H2_FILE_CHANGED_EVENT\` / \`H2_FOLDER_CHANGED_EVENT\` push updates with echo suppression and \`expectedRevision\` clash protection.
   - **Lazy Depth, Stat & Binary Base64**: Incremental folder expansion (\`H2_LIST_FOLDER_REQ\`), lightweight \`H2_STAT_FILE_REQ\`, and 32 MB guarded binary Base64 transfer (\`H2_READ_FILE_REQ\`).
@@ -530,8 +530,8 @@ export class FreshFoodCloudEngine {
   },
   "extensionBridge": {
     "protocol": "H2_CLOUD_BRIDGE",
-    "protocolVersion": "1.5",
-    "supportedVersions": ["1.5"]
+    "protocolVersion": "1.6",
+    "supportedVersions": ["1.6"]
   }
 }
 `

@@ -1,5 +1,5 @@
 /**
- * Workspace File Explorer Sidebar (H2_CLOUD_BRIDGE v1.5).
+ * Workspace File Explorer Sidebar (H2_CLOUD_BRIDGE v1.6).
  * Displays folders (including empty & lazily-loaded subdirectories where childrenLoaded === false)
  * and files from H2_WORKSPACE_TREE / H2_LIST_FOLDER_RES.
  * Supports nested file & folder creation (H2_SAVE_FILE_REQ / H2_CREATE_FOLDER_REQ),

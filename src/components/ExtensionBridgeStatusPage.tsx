@@ -1,6 +1,6 @@
 /**
  * Full-Page Extension Bridge Status Editor Tab View.
- * Displays Clockie H2 Bridge v1.5 connection status, Connect/Disconnect controls,
+ * Displays Clockie H2 Bridge v1.6 connection status, Connect/Disconnect controls,
  * per-tab sessionStorage details, drives, capabilities (including maxPayloadBytes),
  * active real-time file/folder observations, live message stream, and protocol spec.
  *
@@ -8,6 +8,7 @@
  * - React: https://react.dev/reference/react
  * - Window.postMessage: https://developer.mozilla.org/en-US/docs/Web/API/Window/postMessage
  * - Window.sessionStorage: https://developer.mozilla.org/en-US/docs/Web/API/Window/sessionStorage
+ * - Document.prerendering: https://developer.mozilla.org/en-US/docs/Web/API/Document/prerendering
  */
 
 import React, { useState } from 'react';
@@ -98,12 +99,12 @@ export const ExtensionBridgeStatusPage: React.FC<ExtensionBridgeStatusPageProps>
     {
       type: 'Type 0: H2_BRIDGE_READY',
       direction: 'Extension -> Web App',
-      desc: 'Emitted at document_start & DOMContentLoaded when bridge listeners are ready.',
+      desc: 'Emitted at document_start & DOMContentLoaded when bridge listeners are ready (deferred while document.prerendering === true).',
     },
     {
       type: 'Type 1a/1b: H2_CONNECT_REQ / H2_CONNECT_RES',
-      direction: 'Unified Startup',
-      desc: 'Connects with previousSessionId from sessionStorage and supportedVersions: ["1.5"]; returns sessionMode, launchedScope, accessMode, drives, and v1.5 capabilities.',
+      direction: 'Strict v1.6 Startup',
+      desc: 'Connects with protocolVersion: "1.6", supportedVersions: ["1.6"], and previousSessionId from sessionStorage; persists sessions in chrome.storage.session across MV3 SW restarts and tab swaps.',
     },
     {
       type: 'Type 2a: H2_WORKSPACE_TREE_REQ / H2_WORKSPACE_TREE',
@@ -117,7 +118,7 @@ export const ExtensionBridgeStatusPage: React.FC<ExtensionBridgeStatusPageProps>
     },
     {
       type: 'Type 3a/3b: H2_STAT_FILE_REQ / H2_STAT_FILE_RES',
-      direction: 'Lightweight (v1.5)',
+      direction: 'Lightweight Stat',
       desc: 'Fetches exists, fileId, normalized revision, modifiedMs, and sizeBytes without downloading file bytes.',
     },
     {
@@ -157,22 +158,22 @@ export const ExtensionBridgeStatusPage: React.FC<ExtensionBridgeStatusPageProps>
     },
     {
       type: 'Type 11a/11b: H2_OBSERVE_FILE_REQ / H2_OBSERVE_FILE_RES',
-      direction: 'Real-Time Watch (v1.5)',
+      direction: 'Real-Time Watch',
       desc: 'Subscribes to live change events for a single file; reports watchQuality (cloud-push, cloud-poll, native, local-poll).',
     },
     {
       type: 'Type 12a/12b: H2_OBSERVE_FOLDER_REQ / H2_OBSERVE_FOLDER_RES',
-      direction: 'Real-Time Watch (v1.5)',
+      direction: 'Real-Time Watch',
       desc: 'Subscribes to live file/folder change events within a folder (direct or recursive).',
     },
     {
       type: 'Type 13a/13b: H2_UNOBSERVE_REQ / H2_UNOBSERVE_RES',
-      direction: 'Real-Time Watch (v1.5)',
+      direction: 'Real-Time Watch',
       desc: 'Stops a specific observationId or all observations ({ all: true }) for this session.',
     },
     {
       type: 'Type 14 & 15: H2_FILE_CHANGED_EVENT / H2_FOLDER_CHANGED_EVENT',
-      direction: 'Unsolicited Push (v1.5)',
+      direction: 'Unsolicited Push',
       desc: 'Live push events (no requestId) with eventType, revision, and originSessionId for echo suppression.',
     },
     {
@@ -194,11 +195,11 @@ export const ExtensionBridgeStatusPage: React.FC<ExtensionBridgeStatusPageProps>
             <h2 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
               <span>Extension Bridge Status</span>
               <span className="text-xs px-2 py-0.5 rounded-full font-mono bg-blue-50 dark:bg-blue-950/70 border border-blue-200 dark:border-blue-500/40 text-blue-700 dark:text-blue-300 font-normal">
-                H2_CLOUD_BRIDGE v1.5
+                H2_CLOUD_BRIDGE v1.6
               </span>
             </h2>
             <p className="text-xs text-slate-500 dark:text-zinc-400">
-              Zero-URL per-tab sessionStorage binding with real-time observation, optimistic concurrency, and binary Base64 transfer.
+              Prerender-safe zero-URL sessionStorage binding, MV3 session persistence, structured SESSION_EXPIRED recovery, real-time observation, and binary Base64 transfer.
             </p>
           </div>
         </div>
@@ -283,7 +284,7 @@ export const ExtensionBridgeStatusPage: React.FC<ExtensionBridgeStatusPageProps>
             type="button"
             onClick={onConnectBridge}
             className="px-2.5 py-1 text-xs rounded bg-emerald-600 hover:bg-emerald-500 text-white font-medium transition flex items-center gap-1"
-            title="Send H2_CONNECT_REQ (Protocol v1.5)"
+            title="Send H2_CONNECT_REQ (Protocol v1.6)"
           >
             <Plug className="w-3 h-3" />
             <span>Connect (H2_CONNECT_REQ)</span>
@@ -313,7 +314,7 @@ export const ExtensionBridgeStatusPage: React.FC<ExtensionBridgeStatusPageProps>
               : 'border-transparent text-slate-500 dark:text-zinc-400 hover:text-slate-800 dark:hover:text-zinc-200'
           }`}
         >
-          Protocol v1.5 Specification
+          Protocol v1.6 Specification
         </button>
       </div>
 
@@ -339,7 +340,7 @@ export const ExtensionBridgeStatusPage: React.FC<ExtensionBridgeStatusPageProps>
                     )}
                     {connectionReasonCode === 'UNSUPPORTED_VERSION' && (
                       <p className="text-slate-700 dark:text-zinc-300 text-[11px]">
-                        This web app requires H2_CLOUD_BRIDGE v1.5. Update your Clockie H2 extension to v1.5+.
+                        This web app requires H2_CLOUD_BRIDGE v1.6. Update your Clockie H2 extension to v1.6+.
                       </p>
                     )}
                   </div>
@@ -442,7 +443,7 @@ export const ExtensionBridgeStatusPage: React.FC<ExtensionBridgeStatusPageProps>
                 </div>
               )}
 
-              {/* Active v1.5 Real-Time File & Folder Observations */}
+              {/* Active v1.6 Real-Time File & Folder Observations */}
               {extensionStatus === 'connected' && (
                 <div className="p-4 rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-900/50 space-y-2.5">
                   <div className="flex items-center justify-between">
@@ -560,14 +561,19 @@ export const ExtensionBridgeStatusPage: React.FC<ExtensionBridgeStatusPageProps>
             <div className="space-y-4">
               <div className="p-4 rounded-xl border border-blue-300 dark:border-blue-500/30 bg-blue-50 dark:bg-blue-950/20 text-xs text-slate-700 dark:text-zinc-300 space-y-1.5">
                 <div className="font-semibold text-slate-900 dark:text-white">
-                  Zero-URL Session & Envelope Rules (v1.5)
+                  Zero-URL Session, Prerendering & MV3 Persistence Rules (v1.6)
                 </div>
                 <p>
                   URLs stay 100% clean (no <code className="text-red-700 dark:text-red-300 font-mono">#h2Session</code> or{' '}
                   <code className="text-red-700 dark:text-red-300 font-mono">?h2Session</code>). The active sessionId lives only in{' '}
                   <code className="text-emerald-700 dark:text-emerald-300 font-mono">
                     window.sessionStorage[&quot;{H2_SESSION_STORAGE_KEY}&quot;]
-                  </code>.
+                  </code>{' '}
+                  and persists across MV3 service worker restarts and tab swaps in Clockie H2.
+                </p>
+                <p>
+                  Startup defers cleanly while <code className="text-blue-700 dark:text-blue-300 font-mono">document.prerendering === true</code>,
+                  and any post-connect <code className="text-red-700 dark:text-red-300 font-mono">SESSION_EXPIRED</code> error in direct mode triggers a single-flight silent reconnect + retry.
                 </p>
                 <p>
                   Replies are accepted only when <code className="text-blue-700 dark:text-blue-300 font-mono">event.source === window</code>,{' '}

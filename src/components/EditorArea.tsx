@@ -1,8 +1,8 @@
 /**
  * Monaco Editor & Media/Markdown Workspace Area.
- * Supports lazy file loading states for H2_CLOUD_BRIDGE v1.5 (H2_READ_FILE_REQ),
+ * Supports lazy file loading states for H2_CLOUD_BRIDGE v1.6 (H2_READ_FILE_REQ),
  * read-only session enforcement (accessMode === "readonly"), and inline banners
- * for v1.5 real-time external changes & expectedRevision write conflicts.
+ * for v1.6 real-time external changes & expectedRevision write conflicts.
  *
  * Official Documentation:
  * - Monaco Editor React: https://github.com/suren-atoyan/monaco-react
@@ -492,7 +492,7 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
         </div>
       )}
 
-      {/* v1.5 Real-Time External Change & Optimistic Concurrency Conflict Banner */}
+      {/* v1.6 Real-Time External Change & Optimistic Concurrency Conflict Banner */}
       {activeFile.externalChange && (
         <div
           className={`px-3 py-2 border-b text-[11.5px] flex flex-wrap items-center justify-between gap-2 shrink-0 ${

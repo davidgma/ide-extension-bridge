@@ -415,7 +415,7 @@ export const SaveAsModal: React.FC<SaveAsModalProps> = ({
         onClose();
       }
     } catch (err: any) {
-      // v1.5 create-only clash protection (expectedRevision: "NONE") returns reasonCode: "CONFLICT"
+      // v1.6 create-only clash protection (expectedRevision: "NONE") returns reasonCode: "CONFLICT"
       if (err instanceof H2BridgeError && err.reasonCode === 'CONFLICT' && !isOverwrite) {
         const isSameAsSource =
           !targetFile.isUntitled &&

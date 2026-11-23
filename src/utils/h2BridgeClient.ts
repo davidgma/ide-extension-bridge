@@ -1,8 +1,9 @@
 /**
- * Clockie H2 + File Manager — External Web App Bridge Client (Protocol v1.5 / H2_CLOUD_BRIDGE).
+ * Clockie H2 + File Manager — External Web App Bridge Client (Protocol v1.6 / H2_CLOUD_BRIDGE).
  * Implements:
  * - Zero-URL session binding (per-tab window.sessionStorage, never URL or localStorage)
- * - Unified H2_CONNECT_REQ/RES startup (launchedScope + direct modes)
+ * - Strict v1.6 startup (H2_CONNECT_REQ/RES with protocolVersion: "1.6", supportedVersions: ["1.6"])
+ * - Prerender-safe activation, MV3 session persistence, and single-flight SESSION_EXPIRED recovery
  * - Depth-limited multi-drive & driveRoot switching + lazy folder listing
  * - Lightweight file metadata/revision stat (H2_STAT_FILE_REQ/RES)
  * - Text & Base64 binary transfers (readBinaryFile / saveBinaryFile) with 32 MB payload guard
@@ -10,7 +11,6 @@
  * - Real-time file & folder observation (H2_OBSERVE_FILE / H2_OBSERVE_FOLDER / H2_UNOBSERVE)
  *   with live push listeners (H2_FILE_CHANGED_EVENT / H2_FOLDER_CHANGED_EVENT)
  * - Dedicated folder ops, same-drive native moves, and clean disconnect.
- * - Automatic one-shot session recovery if a sessionId expires (e.g. after tab prerender swap or MV3 SW restart).
  *
  * Official Documentation:
  * - Window.postMessage: https://developer.mozilla.org/en-US/docs/Web/API/Window/postMessage
@@ -31,9 +31,9 @@ import {
 } from '../types/ide';
 
 export const H2_PROTOCOL = 'H2_CLOUD_BRIDGE' as const;
-export const H2_PROTOCOL_VERSION = '1.5' as const;
+export const H2_PROTOCOL_VERSION = '1.6' as const;
 export const H2_SESSION_STORAGE_KEY = 'h2_bridge_session_id' as const;
-/** Default v1.5 single-message binary/text payload limit (32 MB raw bytes) */
+/** Default v1.6 single-message binary/text payload limit (32 MB raw bytes) */
 export const H2_DEFAULT_MAX_PAYLOAD_BYTES = 33554432;
 
 /**
@@ -130,7 +130,7 @@ export interface H2FileMetadata {
   mimeType?: string;
   contentType?: 'text' | 'binary';
   encoding?: 'utf-8' | 'base64';
-  /** Normalized provider-agnostic revision string (v1.5) */
+  /** Normalized provider-agnostic revision string (v1.6) */
   revision?: string;
   sizeBytes?: number;
   modifiedMs?: number;
@@ -487,7 +487,7 @@ export function isSessionExpiredError(err: unknown): boolean {
 }
 
 /**
- * Spec-compliant H2 Bridge Client for Protocol v1.5 (H2_CLOUD_BRIDGE).
+ * Spec-compliant H2 Bridge Client for Protocol v1.6 (H2_CLOUD_BRIDGE).
  * Strictly binds session state to per-tab window.sessionStorage (never URL or localStorage).
  */
 export class H2BridgeClient {
@@ -527,7 +527,7 @@ export class H2BridgeClient {
         return;
       }
 
-      // Unsolicited v1.5 push events (no requestId)
+      // Unsolicited v1.6 push events (no requestId)
       if (d.type === 'H2_FILE_CHANGED_EVENT') {
         if (this.sessionId && d.sessionId && d.sessionId !== this.sessionId) return;
         this.hooks.onIncoming?.('H2_FILE_CHANGED_EVENT', d);
@@ -621,7 +621,7 @@ export class H2BridgeClient {
       ...payload,
     };
 
-    // Omit sessionId on H2_CONNECT_REQ per v1.5 spec; include on all subsequent requests
+    // Omit sessionId on H2_CONNECT_REQ per v1.6 spec; include on all subsequent requests
     if (this.sessionId && type !== 'H2_CONNECT_REQ') {
       envelope.sessionId = this.sessionId;
     }
@@ -672,29 +672,37 @@ export class H2BridgeClient {
   }
 
   /**
-   * Silently mints a fresh bridge session via H2_CONNECT_REQ when an existing sessionId
-   * is rejected as unknown or expired. Concurrent callers share one in-flight recovery.
+   * Single-flight reconnect helper (v1.6): clears any stale sessionId from memory & sessionStorage
+   * and mints a fresh session via H2_CONNECT_REQ. Concurrent callers share one in-flight promise.
    */
-  private _recoverSession(): Promise<H2ConnectRes> {
+  public reconnect(): Promise<H2ConnectRes> {
     if (this._recoveryPromise) {
       return this._recoveryPromise;
     }
 
-    const expiredSessionId = this.sessionId;
-    this.sessionId = null;
+    let expiredSessionId = this.sessionId;
     try {
+      if (!expiredSessionId) {
+        expiredSessionId = window.sessionStorage.getItem(this.storageKey);
+      }
       window.sessionStorage.removeItem(this.storageKey);
     } catch {
       // Ignore storage errors
     }
+    this.sessionId = null;
 
-    const recovery = this.connect(this._clientName, { skipPreviousSessionId: true })
+    const recovery = this.connect(this._clientName, {
+      previousSessionIdOverride: expiredSessionId || undefined,
+    })
       .then(res => {
         if (res.success && res.sessionId) {
           this.hooks.onSessionRecovered?.(res, expiredSessionId);
           return res;
         }
-        throw new H2BridgeError(res.error || 'Failed to recover bridge session', res.reasonCode || 'SESSION_EXPIRED');
+        throw new H2BridgeError(
+          res.error || 'Failed to recover bridge session',
+          res.reasonCode || 'SESSION_EXPIRED'
+        );
       })
       .finally(() => {
         if (this._recoveryPromise === recovery) {
@@ -707,8 +715,8 @@ export class H2BridgeClient {
   }
 
   /**
-   * Sends a request and automatically performs a single silent reconnect + retry if Clockie H2
-   * responds with an unknown or expired sessionId.
+   * Sends a request and automatically performs a single-flight reconnect + one-shot retry
+   * when Clockie H2 returns reasonCode: "SESSION_EXPIRED" in direct mode (v1.6).
    */
   public async request<T = any>(
     type: string,
@@ -718,35 +726,37 @@ export class H2BridgeClient {
     try {
       return await this._sendRequest<T>(type, payload, timeoutMs);
     } catch (err) {
+      const isDirectSession = !this.sessionInfo || this.sessionInfo.sessionMode === 'direct';
       const canAutoRecover =
         type !== 'H2_CONNECT_REQ' &&
         type !== 'H2_DISCONNECT_REQ' &&
+        isDirectSession &&
         isSessionExpiredError(err);
 
       if (!canAutoRecover) {
         throw err;
       }
 
-      // Re-establish a fresh session once and transparently retry the original request
-      await this._recoverSession();
+      // Re-establish a fresh direct session once and transparently retry the original request
+      await this.reconnect();
       return await this._sendRequest<T>(type, payload, timeoutMs);
     }
   }
 
-  /** Type 1a/1b: Unified v1.5 connection request (clean URL, per-tab sessionStorage) */
+  /** Type 1a/1b: Unified v1.6 connection request (clean URL, per-tab sessionStorage) */
   public async connect(
     clientName = 'FreshFood Rocks - Monarch IDE',
-    options: { skipPreviousSessionId?: boolean } = {}
+    options: { previousSessionIdOverride?: string } = {}
   ): Promise<H2ConnectRes> {
     this._clientName = clientName;
-    let previousSessionId: string | null = null;
+    let previousSessionId: string | null = options.previousSessionIdOverride ?? null;
     try {
-      if (!options.skipPreviousSessionId) {
+      if (!previousSessionId) {
         previousSessionId = window.sessionStorage.getItem(this.storageKey);
       }
       window.sessionStorage.removeItem(this.storageKey);
     } catch {
-      previousSessionId = null;
+      previousSessionId = options.previousSessionIdOverride ?? null;
     }
 
     const res = await this._sendRequest<H2ConnectRes>(
@@ -810,7 +820,7 @@ export class H2BridgeClient {
     return this.request<H2WorkspaceTree>('H2_LIST_FOLDER_REQ', payload);
   }
 
-  /** Type 3 (NEW IN v1.5): Lightweight metadata + revision stat without downloading bytes */
+  /** Type 3: Lightweight metadata + revision stat without downloading bytes */
   public statFile({
     provider,
     driveRoot = false,
@@ -881,7 +891,7 @@ export class H2BridgeClient {
 
   /**
    * Type 5: Save file edits or create new files/subdirectories.
-   * Supports v1.5 optimistic concurrency via expectedRevision (or "NONE" for create-only).
+   * Supports v1.6 optimistic concurrency via expectedRevision (or "NONE" for create-only).
    */
   public saveFile({
     provider,
@@ -1120,7 +1130,7 @@ export class H2BridgeClient {
     return this.request<H2MoveFolderRes>('H2_MOVE_FOLDER_REQ', payload);
   }
 
-  /** Type 11a/11b (NEW IN v1.5): Subscribe to live change events for a single file */
+  /** Type 11a/11b: Subscribe to live change events for a single file */
   public observeFile({
     provider,
     driveRoot = false,
@@ -1144,7 +1154,7 @@ export class H2BridgeClient {
     return this.request<H2ObserveFileRes>('H2_OBSERVE_FILE_REQ', payload);
   }
 
-  /** Type 12a/12b (NEW IN v1.5): Subscribe to live change events for a folder */
+  /** Type 12a/12b: Subscribe to live change events for a folder */
   public observeFolder({
     provider,
     driveRoot = false,
@@ -1170,7 +1180,7 @@ export class H2BridgeClient {
     return this.request<H2ObserveFolderRes>('H2_OBSERVE_FOLDER_REQ', payload);
   }
 
-  /** Type 13a/13b (NEW IN v1.5): Stop one observation by ID or all observations for this session */
+  /** Type 13a/13b: Stop one observation by ID or all observations for this session */
   public unobserve(
     observationIdOrOptions: string | { observationId?: string; all?: boolean } = { all: true }
   ): Promise<H2UnobserveRes> {

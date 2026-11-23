@@ -1,9 +1,9 @@
 /**
  * Main Application Entry & Workspace Orchestrator for FreshFood Rocks - Monarch IDE.
  * Coordinates file state, open editor tabs, Monaco editor preferences, and
- * Clockie H2 Bridge Protocol v1.5 (H2_CLOUD_BRIDGE) communication:
+ * Clockie H2 Bridge Protocol v1.6 (H2_CLOUD_BRIDGE) communication:
  * - Zero-URL session binding via per-tab window.sessionStorage
- * - Unified H2_CONNECT_REQ/RES startup (launchedScope & direct modes)
+ * - Strict v1.6 H2_CONNECT_REQ/RES startup (prerender-safe, MV3 session persistence, SESSION_EXPIRED recovery)
  * - Depth-limited multi-drive & driveRoot switching + lazy folder expansion
  * - Lightweight stat, lazy/concurrent text & binary Base64 reads (32 MB guard)
  * - Optimistic concurrency via normalized revision / expectedRevision with inline conflict resolution
@@ -434,7 +434,7 @@ export default function App() {
     [updateSettings]
   );
 
-  // Clockie H2 Bridge Protocol v1.5 (H2_CLOUD_BRIDGE) hook
+  // Clockie H2 Bridge Protocol v1.6 (H2_CLOUD_BRIDGE) hook
   const {
     sessionId,
     extensionStatus,
@@ -1190,7 +1190,7 @@ export default function App() {
   // Keep the browser tab favicon black when disconnected/connecting and deep red when connected
   useDynamicFavicon(extensionStatus === 'connected');
 
-  // Derived v1.5 permission / capability flags
+  // Derived v1.6 permission / capability flags
   const isReadOnly = extensionStatus === 'connected' && handshakeInfo?.accessMode === 'readonly';
   const canSave = !isReadOnly && (extensionStatus !== 'connected' || handshakeInfo?.capabilities?.save !== false);
   const canCreateFiles = !isReadOnly && (extensionStatus !== 'connected' || handshakeInfo?.capabilities?.createFiles !== false);
@@ -1233,7 +1233,7 @@ export default function App() {
     [files]
   );
 
-  // v1.5 Real-Time Observation: automatically observe the currently active cloud file
+  // v1.6 Real-Time Observation: automatically observe the currently active cloud file
   // and cleanly unobserve when switching tabs, closing files, or disconnecting.
   const activeObserveTarget = useMemo(() => {
     if (
@@ -1514,7 +1514,7 @@ export default function App() {
     [readCloudFile]
   );
 
-  // v1.5 Conflict / External Change resolution: discard local edits & reload cloud copy
+  // v1.6 Conflict / External Change resolution: discard local edits & reload cloud copy
   const handleReloadFromCloud = useCallback(
     (file: CloudFile) => {
       setFiles(prev =>
@@ -1529,7 +1529,7 @@ export default function App() {
     [readCloudFile]
   );
 
-  // v1.5 Conflict / External Change resolution: force-save local buffer without expectedRevision check
+  // v1.6 Conflict / External Change resolution: force-save local buffer without expectedRevision check
   const handleForceOverwriteCloud = useCallback(
     (file: CloudFile) => {
       const latestRecord = filesRef.current.find(f => f.id === file.id) || file;
@@ -1542,7 +1542,7 @@ export default function App() {
     [saveCloudFile]
   );
 
-  // v1.5 Conflict / External Change resolution: dismiss banner while keeping current local buffer
+  // v1.6 Conflict / External Change resolution: dismiss banner while keeping current local buffer
   const handleDismissExternalChange = useCallback((fileId: string) => {
     setFiles(prev =>
       prev.map(f => (f.id === fileId ? { ...f, externalChange: null } : f))
@@ -1890,7 +1890,7 @@ export default function App() {
         }
       }
 
-      // v1.5 create-only clash guard: send expectedRevision: "NONE" when creating a brand-new path
+      // v1.6 create-only clash guard: send expectedRevision: "NONE" when creating a brand-new path
       const expectedRevision =
         !isOverwrite && handshakeInfo?.capabilities?.expectedRevision !== false
           ? 'NONE'

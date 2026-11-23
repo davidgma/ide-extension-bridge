@@ -1,9 +1,9 @@
 /**
- * React hook managing the Clockie H2 Bridge Protocol v1.5 (H2_CLOUD_BRIDGE) lifecycle:
+ * React hook managing the Clockie H2 Bridge Protocol v1.6 (H2_CLOUD_BRIDGE) lifecycle:
  * 1. Zero-URL Session Binding: never reads or writes #h2Session or ?h2Session in window.location;
  *    stores active sessionId strictly in per-tab window.sessionStorage ("h2_bridge_session_id").
- * 2. Unified Startup (H2_CONNECT_REQ / H2_CONNECT_RES): sends previousSessionId from sessionStorage
- *    and handles both sessionMode: "launched" (with launchedScope) and sessionMode: "direct".
+ * 2. Strict v1.6 Startup (H2_CONNECT_REQ / H2_CONNECT_RES): sends protocolVersion: "1.6",
+ *    supportedVersions: ["1.6"], and previousSessionId from sessionStorage; handles launched & direct modes.
  * 3. Custom "Monarch IDE" Shortcut Launch: when launched on pcloud file "Monarch IDE", immediately opens
  *    a new untitled file and fetches pcloud driveRoot asynchronously in the background.
  * 4. Multi-drive & driveRoot switching (switchDriveRoot / requestWorkspaceTree / listFolder).
@@ -12,8 +12,8 @@
  * 7. Real-time file & folder observation (H2_OBSERVE_FILE / H2_OBSERVE_FOLDER / H2_UNOBSERVE)
  *    with unsolicited push events (H2_FILE_CHANGED_EVENT / H2_FOLDER_CHANGED_EVENT) and echo suppression.
  * 8. Clean teardown on pagehide and explicit disconnect (H2_UNOBSERVE_REQ + H2_DISCONNECT_REQ).
- * 9. Chrome Omnibox Prerendering Guard (defers H2_CONNECT_REQ until document.prerendering === false)
- *    plus transparent one-shot silent session recovery on unknown/expired sessionId.
+ * 9. Chrome Omnibox Prerendering Guard (defers H2_CONNECT_REQ until document.prerendering === false
+ *    and treats reasonCode: "PRERENDERING" as transient) plus direct-mode SESSION_EXPIRED auto-recovery.
  *
  * Official Documentation:
  * - React Hooks: https://react.dev/reference/react
@@ -74,7 +74,7 @@ export interface H2MoveErrorInfo {
   reasonCode: string | null;
 }
 
-/** Reported when H2_SAVE_FILE_REQ fails with reasonCode === "CONFLICT" (v1.5 optimistic concurrency) */
+/** Reported when H2_SAVE_FILE_REQ fails with reasonCode === "CONFLICT" (v1.6 optimistic concurrency) */
 export interface H2SaveConflictInfo {
   localId: string;
   relativePath: string;
@@ -662,7 +662,7 @@ export function useExtensionBridge({
     [requestWorkspaceTree]
   );
 
-  /** Unified v1.5 connection via H2_CONNECT_REQ */
+  /** Unified v1.6 connection via H2_CONNECT_REQ */
   const startBridge = useCallback(
     async (options?: { silentTimeout?: boolean }) => {
       const silentTimeout = Boolean(options?.silentTimeout);
@@ -750,7 +750,7 @@ export function useExtensionBridge({
         },
       });
 
-      // Attach v1.5 real-time push event listeners with echo suppression metadata
+      // Attach v1.6 real-time push event listeners with echo suppression metadata
       client.onFileChanged(evt => {
         const isSelfOrigin = Boolean(
           evt.originSessionId && client.sessionId && evt.originSessionId === client.sessionId
@@ -907,6 +907,11 @@ export function useExtensionBridge({
           statusRef.current = 'disconnected';
           setExtensionStatus('disconnected');
           setSessionId(null);
+          // v1.6: PRERENDERING is transient while a speculative tab is hidden — don't lock out reconnect
+          if (res.reasonCode === 'PRERENDERING') {
+            hasBootedRef.current = false;
+            return;
+          }
           setConnectionError(res.error || 'Connection refused');
           setConnectionReasonCode(res.reasonCode || null);
           refusedReasonRef.current = res.reasonCode || 'REFUSED';
@@ -916,6 +921,11 @@ export function useExtensionBridge({
         statusRef.current = 'disconnected';
         setExtensionStatus('disconnected');
         setSessionId(null);
+
+        if (reasonCode === 'PRERENDERING') {
+          hasBootedRef.current = false;
+          return;
+        }
 
         if (reasonCode === 'TIMEOUT' && silentTimeout) {
           return;
@@ -1044,7 +1054,7 @@ export function useExtensionBridge({
     [applyTreeResult, handshakeInfo?.driveRootActive]
   );
 
-  /** Type 4: Lazy individual file content read (captures v1.5 revision & handles PAYLOAD_TOO_LARGE) */
+  /** Type 4: Lazy individual file content read (captures v1.6 revision & handles PAYLOAD_TOO_LARGE) */
   const readCloudFile = useCallback(
     async (file: CloudFile, encodingOverride?: 'utf-8' | 'base64') => {
       const client = clientRef.current;
@@ -1107,7 +1117,7 @@ export function useExtensionBridge({
           const actualLabel = err.sizeBytes ? ` (${formatFileSize(err.sizeBytes)})` : '';
           onFileContentLoadErrorRef.current?.(
             file.path,
-            `File exceeds the v1.5 bridge payload limit of ${formatFileSize(maxBytes)}${actualLabel}.`
+            `File exceeds the v1.6 bridge payload limit of ${formatFileSize(maxBytes)}${actualLabel}.`
           );
           return;
         }
@@ -1177,7 +1187,7 @@ export function useExtensionBridge({
 
   /**
    * Type 5: Save existing file or create new file/subdirectories.
-   * Enforces v1.5 maxPayloadBytes guard, sends expectedRevision for optimistic concurrency,
+   * Enforces v1.6 maxPayloadBytes guard, sends expectedRevision for optimistic concurrency,
    * and routes CONFLICT responses to onFileSaveConflict so the user can reload or force-overwrite.
    */
   const saveCloudFile = useCallback(
@@ -1667,7 +1677,7 @@ export function useExtensionBridge({
 
   /**
    * Promise-returning Type 5 save for File -> Save As... across any connected drive/folder.
-   * Supports v1.5 expectedRevision (e.g. "NONE" for create-only) and payload size validation.
+   * Supports v1.6 expectedRevision (e.g. "NONE" for create-only) and payload size validation.
    */
   const saveAsCloudFile = useCallback(
     async ({
@@ -1778,7 +1788,7 @@ export function useExtensionBridge({
     [handshakeInfo]
   );
 
-  /** Type 3 (NEW IN v1.5): Lightweight metadata + revision stat without downloading bytes */
+  /** Type 3: Lightweight metadata + revision stat without downloading bytes */
   const statCloudFile = useCallback(
     async ({
       provider,
@@ -1805,7 +1815,7 @@ export function useExtensionBridge({
     [handshakeInfo?.driveRootActive]
   );
 
-  /** Type 4 Binary Helper (v1.5): Fetch binary file (e.g. SQLite DB) as Base64 -> Uint8Array */
+  /** Type 4 Binary Helper (v1.6): Fetch binary file (e.g. SQLite DB) as Base64 -> Uint8Array */
   const readBinaryCloudFile = useCallback(
     async ({
       provider,
@@ -1832,7 +1842,7 @@ export function useExtensionBridge({
     [handshakeInfo?.driveRootActive]
   );
 
-  /** Type 5 Binary Helper (v1.5): Save Uint8Array bytes as Base64 with optional expectedRevision */
+  /** Type 5 Binary Helper (v1.6): Save Uint8Array bytes as Base64 with optional expectedRevision */
   const saveBinaryCloudFile = useCallback(
     async ({
       provider,
@@ -1883,7 +1893,7 @@ export function useExtensionBridge({
     [handshakeInfo]
   );
 
-  /** Type 11a/11b (NEW IN v1.5): Subscribe to live change events for a single cloud file */
+  /** Type 11a/11b: Subscribe to live change events for a single cloud file */
   const observeCloudFile = useCallback(
     async ({
       provider,
@@ -1950,7 +1960,7 @@ export function useExtensionBridge({
     [handshakeInfo?.driveRootActive, handshakeInfo?.capabilities?.observeFiles]
   );
 
-  /** Type 12a/12b (NEW IN v1.5): Subscribe to live change events for a cloud folder */
+  /** Type 12a/12b: Subscribe to live change events for a cloud folder */
   const observeCloudFolder = useCallback(
     async ({
       provider,
@@ -2021,7 +2031,7 @@ export function useExtensionBridge({
     [handshakeInfo?.driveRootActive, handshakeInfo?.capabilities?.observeFolders]
   );
 
-  /** Type 13a/13b (NEW IN v1.5): Stop one observation by ID or all observations for this session */
+  /** Type 13a/13b: Stop one observation by ID or all observations for this session */
   const unobserveCloud = useCallback(
     async (
       observationIdOrOptions: string | { observationId?: string; all?: boolean } = { all: true }
