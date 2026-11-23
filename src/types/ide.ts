@@ -117,6 +117,8 @@ export interface CloudFile {
   externalChange?: ExternalChangeInfo | null;
   /** True when created via File -> New and not yet saved to any cloud drive */
   isUntitled?: boolean;
+  /** True when an open tab's file belongs to another drive or was deleted/overwritten, keeping the tab intact while hiding it from the current Explorer tree */
+  hiddenFromExplorer?: boolean;
   /** True when H2_WORKSPACE_TREE metadata has been hydrated with file content via H2_READ_FILE_RES */
   contentLoaded?: boolean;
   /** True while an H2_READ_FILE_REQ is currently in flight */

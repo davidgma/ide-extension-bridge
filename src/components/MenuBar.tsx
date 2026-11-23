@@ -25,6 +25,8 @@ import {
   Info,
   FilePlus,
   SaveAll,
+  X,
+  XCircle,
 } from 'lucide-react';
 
 type TopMenuKey = 'file' | 'edit' | 'view' | 'bridge' | 'help';
@@ -32,6 +34,8 @@ type TopMenuKey = 'file' | 'edit' | 'view' | 'bridge' | 'help';
 interface MenuBarProps {
   workspaceName: string;
   hasActiveFile: boolean;
+  hasActiveTab: boolean;
+  openTabsCount: number;
   isActiveFileUntitled: boolean;
   isActiveFileLoaded: boolean;
   dirtyFilesCount: number;
@@ -47,6 +51,8 @@ interface MenuBarProps {
   onSaveCurrent: () => void;
   onSaveAs: () => void;
   onSaveAll: () => void;
+  onCloseActiveTab: () => void;
+  onCloseAllTabs: () => void;
   onOpenPreferences: () => void;
   onToggleSidebar: () => void;
   onOpenSearch: () => void;
@@ -61,6 +67,8 @@ interface MenuBarProps {
 export const MenuBar: React.FC<MenuBarProps> = ({
   workspaceName,
   hasActiveFile,
+  hasActiveTab,
+  openTabsCount,
   isActiveFileUntitled,
   isActiveFileLoaded,
   dirtyFilesCount,
@@ -76,6 +84,8 @@ export const MenuBar: React.FC<MenuBarProps> = ({
   onSaveCurrent,
   onSaveAs,
   onSaveAll,
+  onCloseActiveTab,
+  onCloseAllTabs,
   onOpenPreferences,
   onToggleSidebar,
   onOpenSearch,
@@ -240,6 +250,45 @@ export const MenuBar: React.FC<MenuBarProps> = ({
                 {dirtyFilesCount > 0 && !isReadOnly && (
                   <span className="px-1.5 py-0.2 rounded-full bg-blue-600 text-white font-semibold text-[10px]">
                     {dirtyFilesCount}
+                  </span>
+                )}
+              </button>
+
+              <div className="my-1 border-t border-slate-200 dark:border-zinc-700/80" />
+
+              {/* Explicit tab-closing actions (never triggered automatically on drive switches) */}
+              <button
+                type="button"
+                disabled={!hasActiveTab}
+                onClick={() => {
+                  setOpenMenu(null);
+                  onCloseActiveTab();
+                }}
+                className="w-full px-3 py-1.5 text-left flex items-center justify-between hover:bg-red-50 dark:hover:bg-red-950/50 hover:text-red-700 dark:hover:text-red-300 text-xs transition disabled:opacity-40 disabled:pointer-events-none"
+              >
+                <span className="flex items-center gap-2">
+                  <X className="w-3.5 h-3.5 text-red-600 dark:text-red-400" />
+                  <span>Close Tab</span>
+                </span>
+                <kbd className="text-[10px] font-mono text-slate-400 dark:text-zinc-500">Ctrl+W</kbd>
+              </button>
+
+              <button
+                type="button"
+                disabled={openTabsCount === 0}
+                onClick={() => {
+                  setOpenMenu(null);
+                  onCloseAllTabs();
+                }}
+                className="w-full px-3 py-1.5 text-left flex items-center justify-between hover:bg-red-50 dark:hover:bg-red-950/50 hover:text-red-700 dark:hover:text-red-300 text-xs transition disabled:opacity-40 disabled:pointer-events-none"
+              >
+                <span className="flex items-center gap-2">
+                  <XCircle className="w-3.5 h-3.5 text-red-600 dark:text-red-400" />
+                  <span>Close All Tabs</span>
+                </span>
+                {openTabsCount > 0 && (
+                  <span className="text-[10px] font-mono text-slate-400 dark:text-zinc-500">
+                    {openTabsCount}
                   </span>
                 )}
               </button>

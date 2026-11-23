@@ -1,12 +1,15 @@
 /**
- * Workspace File Explorer Sidebar (H2_CLOUD_BRIDGE v1.4).
+ * Workspace File Explorer Sidebar (H2_CLOUD_BRIDGE v1.5).
  * Displays folders (including empty & lazily-loaded subdirectories where childrenLoaded === false)
  * and files from H2_WORKSPACE_TREE / H2_LIST_FOLDER_RES.
  * Supports nested file & folder creation (H2_SAVE_FILE_REQ / H2_CREATE_FOLDER_REQ),
  * dedicated deletion (H2_DELETE_FILE_REQ / H2_DELETE_FOLDER_REQ), same-drive drag & drop / inline
  * rename (H2_MOVE_FILE_REQ / H2_MOVE_FOLDER_REQ), multi-drive switching, and read-only enforcement.
+ * Detached open tabs (hiddenFromExplorer === true) are excluded here so they stay open in the tab bar
+ * without cluttering another drive's tree.
  *
  * Official Documentation:
+ * - React: https://react.dev/reference/react
  * - Lucide React Icons: https://lucide.dev/guide/packages/lucide-react
  * - HTML Drag and Drop API: https://developer.mozilla.org/en-US/docs/Web/API/HTML_Drag_and_Drop_API
  */
@@ -210,12 +213,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
   >(null);
   const [conflictRenameInput, setConflictRenameInput] = useState('');
 
+  // Count visible Explorer files (exclude untitled scratchpads and detached open tabs from other drives/deletes)
   const fileCount = React.useMemo(
     () =>
       files.filter(
         f =>
           !f.isDirectory &&
           !f.isUntitled &&
+          !f.hiddenFromExplorer &&
           (!selectedDrive || selectedDrive === 'all' || !f.cloudProvider || f.cloudProvider === selectedDrive)
       ).length,
     [files, selectedDrive]
@@ -226,12 +231,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
     return Object.entries(drives).filter(([, status]) => status?.connected);
   }, [drives]);
 
-  // Filter files by active drive & search term (untitled files live strictly in the tab bar until saved)
+  // Filter files by active drive & search term (untitled & detached hiddenFromExplorer files stay in the tab bar only)
   const filteredFiles = React.useMemo(
     () =>
       files.filter(
         f =>
           !f.isUntitled &&
+          !f.hiddenFromExplorer &&
           (!selectedDrive || selectedDrive === 'all' || !f.cloudProvider || f.cloudProvider === selectedDrive) &&
           (!searchTerm ||
             f.path.toLowerCase().includes(searchTerm.toLowerCase()) ||

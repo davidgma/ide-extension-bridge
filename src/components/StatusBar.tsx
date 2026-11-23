@@ -1,8 +1,8 @@
 /**
- * Bottom IDE Status Bar (Step 2).
+ * Bottom IDE Status Bar.
  * Displays a compact clickable Bridge status badge (opening Extension Bridge Status),
- * status toast notifications, active provider, cursor coordinates, tab spaces,
- * encoding, and active language.
+ * the active tab's full path and filename (provider/path), status toast notifications,
+ * cursor coordinates, tab spaces, encoding, and active language/viewer type.
  *
  * Official Documentation:
  * - React: https://react.dev/reference/react
@@ -13,10 +13,11 @@ import React from 'react';
 import {
   Plug,
   HardDrive,
+  FileText,
   Bell,
   Lock,
 } from 'lucide-react';
-import { CloudFile, ExtensionStatus } from '../types/ide';
+import { CloudFile, ExtensionStatus, OpenTab } from '../types/ide';
 import {
   getMonacoLanguage,
   isImageFile,
@@ -29,6 +30,7 @@ import {
 
 interface StatusBarProps {
   activeFile: CloudFile | null;
+  activeTab?: OpenTab;
   cursorPos: { line: number; col: number };
   selectionLength: number;
   tabSize?: number;
@@ -40,6 +42,7 @@ interface StatusBarProps {
 
 export const StatusBar: React.FC<StatusBarProps> = ({
   activeFile,
+  activeTab,
   cursorPos,
   selectionLength,
   tabSize = 2,
@@ -49,6 +52,16 @@ export const StatusBar: React.FC<StatusBarProps> = ({
   onOpenBridgeStatus,
 }) => {
   const language = activeFile ? getMonacoLanguage(activeFile.name) : 'plaintext';
+  // Build full path and filename label for the currently active tab
+  const activeTabPathLabel = activeFile
+    ? activeFile.isUntitled
+      ? `${activeFile.name} (Unsaved)`
+      : activeFile.cloudProvider &&
+        activeFile.cloudProvider !== 'Standalone' &&
+        activeFile.cloudProvider !== 'Local Scratchpad'
+      ? `${activeFile.cloudProvider}/${activeFile.path}`
+      : activeFile.path
+    : activeTab?.title || null;
   const nonCodeViewerLabel = activeFile
     ? isPdfFile(activeFile.name, activeFile.mimeType)
       ? 'PDF Document'
@@ -66,8 +79,8 @@ export const StatusBar: React.FC<StatusBarProps> = ({
 
   return (
     <footer className="h-6 bg-slate-100 dark:bg-[#18181b] border-t border-slate-200 dark:border-zinc-800 flex items-center justify-between px-3 text-[11px] select-auto text-slate-600 dark:text-zinc-400 font-mono z-20 shrink-0">
-      {/* Left: Compact Bridge Badge, Toast & Active Provider */}
-      <div className="flex items-center gap-3 min-w-0">
+      {/* Left: Compact Bridge Badge, Active Tab Full Path & Toast */}
+      <div className="flex items-center gap-3 min-w-0 flex-1 mr-3">
         <button
           type="button"
           onClick={onOpenBridgeStatus}
@@ -107,19 +120,26 @@ export const StatusBar: React.FC<StatusBarProps> = ({
           )}
         </button>
 
-        {/* Status notification toast */}
-        {statusNotification && (
-          <div className="hidden md:flex items-center gap-1 text-slate-800 dark:text-zinc-200 bg-white dark:bg-zinc-800/80 px-2 py-0.5 rounded border border-slate-300 dark:border-zinc-700/60">
-            <Bell className="w-2.5 h-2.5 text-blue-600 dark:text-blue-400 shrink-0" />
-            <span className="truncate max-w-[260px]">{statusNotification}</span>
+        {/* Full path and filename of the active tab (always visible & selectable for easy copying) */}
+        {activeTabPathLabel && (
+          <div
+            className="flex items-center gap-1.5 min-w-0 text-slate-700 dark:text-zinc-300"
+            title={activeTabPathLabel}
+          >
+            {activeFile && !activeFile.isUntitled ? (
+              <HardDrive className="w-3 h-3 text-emerald-600 dark:text-emerald-400 shrink-0" />
+            ) : (
+              <FileText className="w-3 h-3 text-blue-600 dark:text-blue-400 shrink-0" />
+            )}
+            <span className="truncate select-auto">{activeTabPathLabel}</span>
           </div>
         )}
 
-        {/* Active Cloud Provider */}
-        {activeFile && (
-          <div className="hidden lg:flex items-center gap-1 text-slate-600 dark:text-zinc-400">
-            <HardDrive className="w-2.5 h-2.5 text-emerald-600 dark:text-emerald-400" />
-            <span>{activeFile.cloudProvider}</span>
+        {/* Status notification toast */}
+        {statusNotification && (
+          <div className="hidden md:flex items-center gap-1 text-slate-800 dark:text-zinc-200 bg-white dark:bg-zinc-800/80 px-2 py-0.5 rounded border border-slate-300 dark:border-zinc-700/60 shrink-0">
+            <Bell className="w-2.5 h-2.5 text-blue-600 dark:text-blue-400 shrink-0" />
+            <span className="truncate max-w-[260px]">{statusNotification}</span>
           </div>
         )}
       </div>

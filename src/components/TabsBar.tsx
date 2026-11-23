@@ -1,4 +1,15 @@
-import React from 'react';
+/**
+ * Open Editor Tabs Bar.
+ * Displays open cloud files, untitled scratchpads, and singleton utility tabs (Bridge Status,
+ * Debugger, Preferences). Always shows provider/path in hover tooltips and renders a compact
+ * drive badge next to filenames when multiple open tabs share the same filename.
+ *
+ * Official Documentation:
+ * - React: https://react.dev/reference/react
+ * - Lucide React Icons: https://lucide.dev/guide/packages/lucide-react
+ */
+
+import React, { useMemo } from 'react';
 import { OpenTab, CloudFile } from '../types/ide';
 import { 
   X, 
@@ -57,6 +68,18 @@ export const TabsBar: React.FC<TabsBarProps> = ({
       : files.find(f => f.id === activeTabId);
   const isMd = activeFile && isMarkdownFile(activeFile.name);
 
+  // Count how many open file tabs share each filename (case-insensitive) so we only
+  // display a compact drive badge when disambiguating duplicate tab names.
+  const filenameCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const tab of openTabs) {
+      if (tab.kind && tab.kind !== 'file') continue;
+      const key = tab.title.toLowerCase();
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    return counts;
+  }, [openTabs]);
+
   const getTabIcon = (tab: OpenTab) => {
     if (tab.kind === 'bridge-status') {
       return <Radio className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />;
@@ -102,6 +125,16 @@ export const TabsBar: React.FC<TabsBarProps> = ({
           const file = isVirtual ? undefined : files.find(f => f.id === tab.fileId);
           const isActive = tab.fileId === activeTabId;
           const isDirty = file?.isDirty;
+          const hasCloudProvider = Boolean(
+            file?.cloudProvider &&
+              file.cloudProvider !== 'Standalone' &&
+              file.cloudProvider !== 'Local Scratchpad'
+          );
+          const hasDuplicateName =
+            !isVirtual && (filenameCounts.get(tab.title.toLowerCase()) ?? 0) > 1;
+          const fullTooltipPath = hasCloudProvider
+            ? `${file!.cloudProvider}/${tab.path}`
+            : tab.path;
 
           return (
             <div
@@ -116,7 +149,7 @@ export const TabsBar: React.FC<TabsBarProps> = ({
                   ? tab.title
                   : file?.isUntitled
                   ? `${tab.title} (Unsaved scratchpad — use Save or Save As...)`
-                  : `${tab.path} ${isDirty ? '(Unsaved Changes)' : ''}`
+                  : `${fullTooltipPath}${isDirty ? ' (Unsaved Changes)' : ''}`
               }
               className={`group relative h-full flex items-center gap-2 px-3 border-r border-slate-200 dark:border-zinc-800/80 cursor-pointer text-xs transition-colors shrink-0 ${
                 isActive
@@ -132,7 +165,7 @@ export const TabsBar: React.FC<TabsBarProps> = ({
               {/* Icon */}
               {getTabIcon(tab)}
 
-              {/* Title */}
+              {/* Title + optional drive disambiguation badge when duplicate filenames are open */}
               <span
                 className={`truncate max-w-[190px] text-[11.5px] ${
                   isVirtual ? 'font-sans' : 'font-mono'
@@ -140,6 +173,12 @@ export const TabsBar: React.FC<TabsBarProps> = ({
               >
                 {tab.title}
               </span>
+
+              {hasDuplicateName && !file?.isUntitled && hasCloudProvider && (
+                <span className="px-1.5 py-0.2 rounded text-[9.5px] font-mono bg-blue-50 dark:bg-blue-950/70 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-500/30 shrink-0">
+                  {file!.cloudProvider}
+                </span>
+              )}
 
               {/* Dirty indicator or close button */}
               <div className="flex items-center ml-1">

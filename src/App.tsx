@@ -204,7 +204,8 @@ export default function App() {
     []
   );
 
-  // Synchronize local workspace tree & open tabs after a move/rename (including folder subtrees)
+  // Synchronize local workspace tree & open tabs after a move/rename (including folder subtrees).
+  // Never silently closes open tabs if a move overwrites an open target file or folder.
   const applyLocalMove = useCallback(
     ({
       itemType,
@@ -231,84 +232,189 @@ export default function App() {
       const newName = newLastSlash >= 0 ? cleanNew.slice(newLastSlash + 1) : cleanNew;
       const newParentPath = newLastSlash >= 0 ? cleanNew.slice(0, newLastSlash) : '';
 
-      const displacedIds = new Set<string>();
+      const openFileIds = new Set(
+        openTabsRef.current
+          .filter(t => !t.kind || t.kind === 'file')
+          .map(t => t.fileId)
+      );
 
-      setFiles(prev => {
-        const next: CloudFile[] = [];
-        for (const item of prev) {
-          const sameProvider = !provider || !item.cloudProvider || item.cloudProvider === provider;
-          if (!sameProvider) {
-            next.push(item);
-            continue;
-          }
+      const prevFiles = filesRef.current;
+      const matchesProvider = (item: CloudFile) =>
+        !provider || !item.cloudProvider || item.cloudProvider === provider;
 
-          if (itemType === 'file') {
-            if (!item.isDirectory && item.path === cleanOld) {
-              next.push({
+      const sourceFile =
+        itemType === 'file'
+          ? prevFiles.find(
+              item =>
+                !item.isDirectory &&
+                !item.hiddenFromExplorer &&
+                matchesProvider(item) &&
+                item.path === cleanOld
+            )
+          : undefined;
+      const displacedFile =
+        itemType === 'file'
+          ? prevFiles.find(
+              item =>
+                !item.isDirectory &&
+                !item.hiddenFromExplorer &&
+                matchesProvider(item) &&
+                item.path === cleanNew
+            )
+          : undefined;
+
+      // If an un-open source file overwrites an open target tab, re-point the open tab in place
+      // to the moved file and reload its content rather than closing the user's tab.
+      const shouldRepointDisplacedTab = Boolean(
+        itemType === 'file' &&
+          displacedFile &&
+          openFileIds.has(displacedFile.id) &&
+          (!sourceFile || !openFileIds.has(sourceFile.id))
+      );
+
+      let fileToReloadAfterRepoint: CloudFile | null = null;
+      const updatedTabPathsById = new Map<string, { path: string; title?: string; isDirty?: boolean }>();
+
+      const nextFiles: CloudFile[] = [];
+      for (const item of prevFiles) {
+        if (!matchesProvider(item) || item.hiddenFromExplorer) {
+          nextFiles.push(item);
+          continue;
+        }
+
+        if (itemType === 'file') {
+          if (shouldRepointDisplacedTab && displacedFile) {
+            if (sourceFile && item.id === sourceFile.id) {
+              // Absorbed into the displaced tab's file entry below
+              continue;
+            }
+            if (item.id === displacedFile.id) {
+              const adoptedContent = sourceFile?.contentLoaded ? sourceFile.content : item.content;
+              const needsRemoteReload = !sourceFile?.contentLoaded;
+              const repointed: CloudFile = {
                 ...item,
                 path: cleanNew,
                 name: newName,
                 parentRelativePath: newParentPath,
-                cloudFileId: updatedId ?? item.cloudFileId,
-                parentId: updatedParentId ?? item.parentId,
-                revision: updatedRevision ?? item.revision,
+                cloudFileId: updatedId ?? sourceFile?.cloudFileId ?? item.cloudFileId,
+                parentId: updatedParentId ?? sourceFile?.parentId ?? item.parentId,
+                revision: updatedRevision ?? sourceFile?.revision,
+                content: needsRemoteReload ? '' : adoptedContent,
+                contentLoaded: !needsRemoteReload,
+                isLoadingContent: needsRemoteReload,
+                loadError: undefined,
+                externalChange: null,
+                externalVersion: (item.externalVersion ?? 0) + 1,
+                hiddenFromExplorer: false,
+                isDirty: false,
                 lastModified: new Date().toLocaleTimeString(),
+              };
+              if (!needsRemoteReload) {
+                latestContentByIdRef.current[repointed.id] = adoptedContent;
+              } else {
+                fileToReloadAfterRepoint = repointed;
+              }
+              updatedTabPathsById.set(repointed.id, { path: cleanNew, title: newName, isDirty: false });
+              nextFiles.push(repointed);
+              continue;
+            }
+          }
+
+          if (!item.isDirectory && item.path === cleanOld) {
+            updatedTabPathsById.set(item.id, { path: cleanNew, title: newName });
+            nextFiles.push({
+              ...item,
+              path: cleanNew,
+              name: newName,
+              parentRelativePath: newParentPath,
+              cloudFileId: updatedId ?? item.cloudFileId,
+              parentId: updatedParentId ?? item.parentId,
+              revision: updatedRevision ?? item.revision,
+              lastModified: new Date().toLocaleTimeString(),
+            });
+          } else if (!item.isDirectory && item.path === cleanNew) {
+            // Source file is also open in another tab: keep displaced open tab with inline notice
+            if (openFileIds.has(item.id)) {
+              nextFiles.push({
+                ...item,
+                hiddenFromExplorer: true,
+                externalChange: {
+                  eventType: 'deleted',
+                  message:
+                    'This file was overwritten by a moved file. You can Save As a copy or close this tab.',
+                },
               });
-            } else if (!item.isDirectory && item.path === cleanNew) {
-              // Overwritten target file removed
-              displacedIds.add(item.id);
-            } else {
-              next.push(item);
             }
           } else {
-            if (item.isDirectory && item.path === cleanOld) {
-              next.push({
-                ...item,
-                id: `dir-${item.cloudProvider}-${cleanNew}`,
-                path: cleanNew,
-                name: newName,
-                parentRelativePath: newParentPath,
-                folderId: updatedId ?? item.folderId,
-                parentId: updatedParentId ?? item.parentId,
-                lastModified: new Date().toLocaleTimeString(),
-              });
-            } else if (item.path.startsWith(`${cleanOld}/`)) {
-              const suffix = item.path.slice(cleanOld.length + 1);
-              const updatedPath = `${cleanNew}/${suffix}`;
-              const updatedParent = updatedPath.includes('/')
-                ? updatedPath.slice(0, updatedPath.lastIndexOf('/'))
-                : '';
-              next.push({
-                ...item,
-                path: updatedPath,
-                parentRelativePath: updatedParent,
-              });
-            } else if (item.path === cleanNew || item.path.startsWith(`${cleanNew}/`)) {
-              displacedIds.add(item.id);
-            } else {
-              next.push(item);
+            nextFiles.push(item);
+          }
+        } else {
+          if (item.isDirectory && item.path === cleanOld) {
+            nextFiles.push({
+              ...item,
+              id: `dir-${item.cloudProvider}-${cleanNew}`,
+              path: cleanNew,
+              name: newName,
+              parentRelativePath: newParentPath,
+              folderId: updatedId ?? item.folderId,
+              parentId: updatedParentId ?? item.parentId,
+              lastModified: new Date().toLocaleTimeString(),
+            });
+          } else if (item.path.startsWith(`${cleanOld}/`)) {
+            const suffix = item.path.slice(cleanOld.length + 1);
+            const updatedPath = `${cleanNew}/${suffix}`;
+            const updatedParent = updatedPath.includes('/')
+              ? updatedPath.slice(0, updatedPath.lastIndexOf('/'))
+              : '';
+            if (!item.isDirectory) {
+              updatedTabPathsById.set(item.id, { path: updatedPath });
             }
+            nextFiles.push({
+              ...item,
+              path: updatedPath,
+              parentRelativePath: updatedParent,
+            });
+          } else if (item.path === cleanNew || item.path.startsWith(`${cleanNew}/`)) {
+            // Keep any open file tabs inside an overwritten folder open with a clear banner
+            if (!item.isDirectory && openFileIds.has(item.id)) {
+              nextFiles.push({
+                ...item,
+                hiddenFromExplorer: true,
+                externalChange: {
+                  eventType: 'deleted',
+                  message:
+                    'This file was overwritten by a moved folder. You can Save As a copy or close this tab.',
+                },
+              });
+            }
+          } else {
+            nextFiles.push(item);
           }
         }
-        return next;
-      });
+      }
 
-      setOpenTabs(prevTabs => {
-        const filtered = prevTabs.filter(t => !displacedIds.has(t.fileId));
-        return filtered.map(t => {
-          if (itemType === 'file') {
-            if (t.path === cleanOld) {
-              return { ...t, path: cleanNew, title: newName };
-            }
-          } else if (t.path.startsWith(`${cleanOld}/`)) {
-            const suffix = t.path.slice(cleanOld.length + 1);
-            return { ...t, path: `${cleanNew}/${suffix}` };
-          }
-          return t;
-        });
-      });
+      filesRef.current = nextFiles;
+      setFiles(nextFiles);
 
-      setActiveTabId(curr => (curr && displacedIds.has(curr) ? null : curr));
+      // Update paths/titles on moved tabs without closing any open tabs
+      if (updatedTabPathsById.size > 0) {
+        setOpenTabs(prevTabs =>
+          prevTabs.map(t => {
+            const patch = updatedTabPathsById.get(t.fileId);
+            if (!patch) return t;
+            return {
+              ...t,
+              path: patch.path,
+              title: patch.title ?? t.title,
+              isDirty: patch.isDirty ?? t.isDirty,
+            };
+          })
+        );
+      }
+
+      if (fileToReloadAfterRepoint) {
+        readCloudFileRef.current?.(fileToReloadAfterRepoint);
+      }
     },
     []
   );
@@ -386,92 +492,116 @@ export default function App() {
           )
         : incomingItems;
 
-      // Always preserve untitled scratchpad files and unsaved dirty edits across drive switches / tree reloads
+      // Preserve ALL currently open tabs (clean, dirty, and untitled) across drive switches,
+      // tree refreshes, and Return to Launched Scope so switching Explorer drives never closes tabs.
       const prevFiles = filesRef.current;
-      const untitledFiles = prevFiles.filter(f => f.isUntitled);
-      const dirtyCloudFiles = prevFiles.filter(f => !f.isDirectory && !f.isUntitled && f.isDirty);
-
-      const hydratedWithDirty = hydratedList.map(item => {
-        if (!item.isDirectory) {
-          const dirtyMatch = dirtyCloudFiles.find(
-            d => d.path === item.path && (!d.cloudProvider || d.cloudProvider === item.cloudProvider)
-          );
-          if (dirtyMatch) {
-            return {
-              ...item,
-              content: dirtyMatch.content,
-              contentLoaded: true,
-              isLoadingContent: false,
-              isDirty: true,
-              externalVersion: dirtyMatch.externalVersion,
-            };
-          }
-        }
-        return item;
-      });
-
-      const unmergedDirty = dirtyCloudFiles.filter(
-        d =>
-          !hydratedList.some(
-            item =>
-              !item.isDirectory &&
-              item.path === d.path &&
-              (!d.cloudProvider || d.cloudProvider === item.cloudProvider)
-          )
+      const openFileIds = new Set(
+        openTabsRef.current
+          .filter(t => !t.kind || t.kind === 'file')
+          .map(t => t.fileId)
+      );
+      const preservedCandidates = prevFiles.filter(
+        f => !f.isDirectory && (openFileIds.has(f.id) || f.isUntitled || f.isDirty)
       );
 
-      const nextFiles = [...hydratedWithDirty, ...unmergedDirty, ...untitledFiles];
+      const matchedPrevIds = new Set<string>();
+      const relinkedTabMeta = new Map<string, { path: string; title: string }>();
+      let resolvedPrimaryFile: CloudFile | undefined = primaryFile;
+
+      const matchesIncomingFile = (prevFile: CloudFile, incoming: CloudFile): boolean => {
+        if (prevFile.isUntitled) return false;
+        const sameProvider =
+          !prevFile.cloudProvider ||
+          !incoming.cloudProvider ||
+          prevFile.cloudProvider === incoming.cloudProvider;
+        if (!sameProvider) return false;
+        // Prefer stable cloudFileId match across driveRoot <-> launchedScope switches
+        if (prevFile.cloudFileId && incoming.cloudFileId) {
+          return prevFile.cloudFileId === incoming.cloudFileId;
+        }
+        // Fallback to path + driveRoot match when cloudFileId is unavailable
+        return (
+          prevFile.path === incoming.path &&
+          Boolean(prevFile.driveRoot) === Boolean(incoming.driveRoot)
+        );
+      };
+
+      const mergedIncoming = hydratedList.map(item => {
+        if (item.isDirectory) return item;
+        const prevMatch = preservedCandidates.find(
+          prevFile => !matchedPrevIds.has(prevFile.id) && matchesIncomingFile(prevFile, item)
+        );
+        if (!prevMatch) return item;
+
+        matchedPrevIds.add(prevMatch.id);
+        relinkedTabMeta.set(prevMatch.id, { path: item.path, title: item.name });
+
+        const keepExistingContent = Boolean(prevMatch.contentLoaded || prevMatch.isDirty);
+        const mergedRecord: CloudFile = {
+          ...item,
+          // Keep the existing client-side id so open tabs and Monaco editor models never remount
+          id: prevMatch.id,
+          hiddenFromExplorer: false,
+          content: keepExistingContent ? prevMatch.content : item.content,
+          contentLoaded: keepExistingContent ? true : item.contentLoaded,
+          isLoadingContent: keepExistingContent ? false : item.isLoadingContent,
+          isDirty: Boolean(prevMatch.isDirty),
+          externalVersion: prevMatch.externalVersion,
+          externalChange: prevMatch.externalChange,
+          binaryUrl: keepExistingContent ? prevMatch.binaryUrl : item.binaryUrl,
+          isBinary: prevMatch.isBinary ?? item.isBinary,
+        };
+
+        if (primaryFile && item.id === primaryFile.id) {
+          resolvedPrimaryFile = mergedRecord;
+        }
+        return mergedRecord;
+      });
+
+      // Keep any open, dirty, or untitled files not in this Explorer tree detached (hiddenFromExplorer)
+      // so their tabs stay fully functional without appearing in another drive's tree.
+      const detachedPreserved = preservedCandidates
+        .filter(prevFile => !matchedPrevIds.has(prevFile.id))
+        .map(prevFile =>
+          prevFile.isUntitled ? prevFile : { ...prevFile, hiddenFromExplorer: true }
+        );
+
+      const nextFiles = [...mergedIncoming, ...detachedPreserved];
       filesRef.current = nextFiles;
       setFiles(nextFiles);
       setCloudProvider(provider);
       setSelectedDrive(provider);
       setWorkspaceName(rootName || 'Cloud Workspace');
 
-      const retainedFileIdSet = new Set(nextFiles.filter(f => !f.isDirectory).map(f => f.id));
-
       setOpenTabs(prevTabs => {
-        const preservedTabs = prevTabs.filter(
-          t =>
-            t.kind === 'bridge-status' ||
-            t.kind === 'bridge-debugger' ||
-            t.kind === 'preferences' ||
-            retainedFileIdSet.has(t.fileId)
-        );
+        // Keep EVERY existing tab open; only refresh path/title for re-linked files
+        const updatedTabs = prevTabs.map(t => {
+          const meta = relinkedTabMeta.get(t.fileId);
+          return meta ? { ...t, path: meta.path, title: meta.title } : t;
+        });
 
-        if (primaryFile) {
-          const alreadyOpen = preservedTabs.some(t => t.fileId === primaryFile.id);
+        if (resolvedPrimaryFile) {
+          const alreadyOpen = updatedTabs.some(t => t.fileId === resolvedPrimaryFile!.id);
           return alreadyOpen
-            ? preservedTabs
+            ? updatedTabs
             : [
-                ...preservedTabs,
+                ...updatedTabs,
                 {
-                  fileId: primaryFile.id,
-                  path: primaryFile.path,
-                  title: primaryFile.name,
+                  fileId: resolvedPrimaryFile.id,
+                  path: resolvedPrimaryFile.path,
+                  title: resolvedPrimaryFile.name,
                   previewMode: 'split',
                 },
               ];
         }
-        return preservedTabs;
+        return updatedTabs;
       });
 
-      if (primaryFile) {
-        setActiveTabId(primaryFile.id);
-        readCloudFileRef.current?.(primaryFile);
-      } else {
-        setActiveTabId(curr => {
-          if (!curr) return null;
-          if (
-            curr === BRIDGE_STATUS_TAB_ID ||
-            curr === BRIDGE_DEBUGGER_TAB_ID ||
-            curr === PREFERENCES_TAB_ID ||
-            retainedFileIdSet.has(curr)
-          ) {
-            return curr;
-          }
-          const fallbackOpen = nextFiles.find(f => !f.isDirectory && (f.isUntitled || f.isDirty));
-          return fallbackOpen?.id ?? null;
-        });
+      if (resolvedPrimaryFile) {
+        setActiveTabId(resolvedPrimaryFile.id);
+        if (!resolvedPrimaryFile.contentLoaded && !resolvedPrimaryFile.isDirty) {
+          readCloudFileRef.current?.(resolvedPrimaryFile);
+        }
       }
 
       // If triggered by the custom "Monarch IDE" pcloud shortcut, highlight & expand the configured folder
@@ -635,10 +765,14 @@ export default function App() {
             const latestContent = latestContentByIdRef.current[f.id] ?? f.content;
             const stillModified = latestContent !== savedContent;
             hasNewerLocalEdits = stillModified;
+            const resolvedProvider = res.provider || f.cloudProvider;
+            const belongsToActiveExplorer =
+              !selectedDrive || selectedDrive === 'all' || resolvedProvider === selectedDrive;
             return {
               ...f,
               isUntitled: false,
-              cloudProvider: res.provider || f.cloudProvider,
+              hiddenFromExplorer: belongsToActiveExplorer ? false : f.hiddenFromExplorer,
+              cloudProvider: resolvedProvider,
               cloudFileId: res.fileId ?? f.cloudFileId,
               parentId: res.parentFolderId ?? f.parentId,
               path: res.relativePath || f.path,
@@ -843,6 +977,7 @@ export default function App() {
               f.id === matchedFile.id
                 ? {
                     ...f,
+                    hiddenFromExplorer: true,
                     externalChange: {
                       eventType: 'deleted',
                       originClientName: event.originClientName,
@@ -894,8 +1029,16 @@ export default function App() {
     },
 
     onItemDeleted: (itemType, relativePath, res: H2DeleteFileRes | H2DeleteFolderRes) => {
-      const removedIds = new Set<string>();
+      // Never auto-close open tabs when deleting from the Explorer: keep open file tabs intact
+      // with hiddenFromExplorer: true and an inline recovery banner (Re-save / Save As Copy).
+      const openFileIds = new Set(
+        openTabsRef.current
+          .filter(t => !t.kind || t.kind === 'file')
+          .map(t => t.fileId)
+      );
       const fileId = 'fileId' in res ? res.fileId : undefined;
+      const deleteActionLabel = res.trashed ? 'moved to trash' : 'deleted';
+
       setFiles(prev => {
         const next: CloudFile[] = [];
         for (const item of prev) {
@@ -905,28 +1048,23 @@ export default function App() {
                 item.path.startsWith(`${relativePath}/`) ||
                 (Boolean(res.folderId) && item.folderId === res.folderId)
               : item.path === relativePath || (Boolean(fileId) && item.cloudFileId === fileId);
+
           if (isMatch) {
-            removedIds.add(item.id);
+            if (!item.isDirectory && openFileIds.has(item.id)) {
+              next.push({
+                ...item,
+                hiddenFromExplorer: true,
+                externalChange: {
+                  eventType: 'deleted',
+                  message: `This file was ${deleteActionLabel} from the Explorer. You can re-save it to cloud or Save As a copy.`,
+                },
+              });
+            }
           } else {
             next.push(item);
           }
         }
         return next;
-      });
-
-      setOpenTabs(prevTabs => {
-        const remaining = prevTabs.filter(
-          t =>
-            !removedIds.has(t.fileId) &&
-            !(itemType === 'folder' && (t.path === relativePath || t.path.startsWith(`${relativePath}/`))) &&
-            t.path !== relativePath
-        );
-        setActiveTabId(curr => {
-          if (!curr) return null;
-          const stillOpen = remaining.some(t => t.fileId === curr);
-          return stillOpen ? curr : remaining[remaining.length - 1]?.fileId ?? null;
-        });
-        return remaining;
       });
 
       notify(`${res.trashed ? 'Trashed' : 'Deleted'} ${relativePath}`);
@@ -1202,16 +1340,34 @@ export default function App() {
     setSelectionLength(prev => (prev === selLen ? prev : selLen));
   }, []);
 
-  // Manual sample workspace loader when disconnected
+  // Manual sample workspace loader when disconnected (merges with existing open tabs instead of closing them)
   const handleLoadSampleWorkspace = useCallback(() => {
-    setFiles(INITIAL_CLOUD_FILES);
+    const sampleIds = new Set(INITIAL_CLOUD_FILES.map(f => f.id));
+    const openFileIds = new Set(
+      openTabsRef.current
+        .filter(t => !t.kind || t.kind === 'file')
+        .map(t => t.fileId)
+    );
+    const preservedOpenFiles = filesRef.current
+      .filter(f => !f.isDirectory && !sampleIds.has(f.id) && (openFileIds.has(f.id) || f.isUntitled || f.isDirty))
+      .map(f => (f.isUntitled ? f : { ...f, hiddenFromExplorer: true }));
+
+    const mergedFiles = [...INITIAL_CLOUD_FILES, ...preservedOpenFiles];
+    filesRef.current = mergedFiles;
+    setFiles(mergedFiles);
     setCloudProvider('Standalone');
     setSelectedDrive(undefined);
     setWorkspaceName('FreshFood Vault');
-    setOpenTabs([
+
+    const sampleTabs: OpenTab[] = [
       { fileId: 'file-readme', path: 'README.md', title: 'README.md', previewMode: 'split' },
       { fileId: 'file-engine-ts', path: 'src/api/freshfood-engine.ts', title: 'freshfood-engine.ts', previewMode: 'code' },
-    ]);
+    ];
+    setOpenTabs(prevTabs => {
+      const existingIds = new Set(prevTabs.map(t => t.fileId));
+      const additions = sampleTabs.filter(t => !existingIds.has(t.fileId));
+      return [...prevTabs, ...additions];
+    });
     setActiveTabId('file-readme');
     notify('Loaded sample workspace');
   }, [notify]);
@@ -1414,7 +1570,8 @@ export default function App() {
       setFiles(prev =>
         prev.flatMap(f => {
           if (!closeSet.has(f.id)) return [f];
-          if (f.isUntitled) {
+          // Remove untitled scratchpads and detached hiddenFromExplorer files once explicitly closed
+          if (f.isUntitled || f.hiddenFromExplorer) {
             delete latestContentByIdRef.current[f.id];
             return [];
           }
@@ -1770,12 +1927,15 @@ export default function App() {
         resolvedPath === sourceFile.path;
 
       if (wasUntitled || isSameExistingFile) {
+        const belongsToActiveExplorer =
+          !selectedDrive || selectedDrive === 'all' || resolvedProvider === selectedDrive;
         setFiles(prev => {
           const updated = prev.map(f =>
             f.id === sourceFile.id
               ? {
                   ...f,
                   isUntitled: false,
+                  hiddenFromExplorer: !belongsToActiveExplorer,
                   cloudProvider: resolvedProvider,
                   driveRoot,
                   cloudFileId: res.fileId ?? f.cloudFileId,
@@ -1825,6 +1985,8 @@ export default function App() {
         ? `${resolvedProvider}:${String(res.fileId)}`
         : `h2-${resolvedProvider}-${resolvedPath}-${Date.now()}`;
 
+      const belongsToActiveExplorerCopy =
+        !selectedDrive || selectedDrive === 'all' || resolvedProvider === selectedDrive;
       let finalIdToActivate = newFileId;
       setFiles(prev => {
         const existingMatch = prev.find(
@@ -1843,6 +2005,7 @@ export default function App() {
               f.id === existingMatch.id
                 ? {
                     ...f,
+                    hiddenFromExplorer: !belongsToActiveExplorerCopy,
                     cloudFileId: res.fileId ?? f.cloudFileId,
                     parentId: res.parentFolderId ?? f.parentId,
                     parentRelativePath: resolvedParent,
@@ -1878,6 +2041,7 @@ export default function App() {
                 driveRoot,
                 isDirectory: false,
                 isUntitled: false,
+                hiddenFromExplorer: !belongsToActiveExplorerCopy,
                 cloudProvider: resolvedProvider,
                 mimeType: resolvedMime,
                 contentType: isBinary ? ('binary' as const) : ('text' as const),
@@ -1918,6 +2082,7 @@ export default function App() {
     },
     [
       handshakeInfo?.capabilities?.expectedRevision,
+      selectedDrive,
       saveAsCloudFile,
       ensureFolderNodesInTree,
       executeCloseTabs,
@@ -2105,12 +2270,31 @@ export default function App() {
           permanent: false,
         });
       } else {
-        setFiles(prev => prev.filter(f => f.id !== fileId));
-        handleCloseTab(fileId);
+        // Offline delete: keep open tab intact with hiddenFromExplorer + recovery banner
+        const isOpenInTab = openTabsRef.current.some(t => t.fileId === fileId);
+        if (isOpenInTab) {
+          setFiles(prev =>
+            prev.map(f =>
+              f.id === fileId
+                ? {
+                    ...f,
+                    hiddenFromExplorer: true,
+                    externalChange: {
+                      eventType: 'deleted',
+                      message:
+                        'This file was deleted from the Explorer. You can Save As a copy or close this tab.',
+                    },
+                  }
+                : f
+            )
+          );
+        } else {
+          setFiles(prev => prev.filter(f => f.id !== fileId));
+        }
         notify(`Deleted ${target.path}`);
       }
     },
-    [isReadOnly, canDeleteFiles, files, extensionStatus, handshakeInfo?.driveRootActive, deleteCloudItem, handleCloseTab, notify]
+    [isReadOnly, canDeleteFiles, files, extensionStatus, handshakeInfo?.driveRootActive, deleteCloudItem, notify]
   );
 
   // Delete folder & descendants (uses H2_DELETE_FOLDER_REQ when connected)
@@ -2137,16 +2321,32 @@ export default function App() {
           permanent: false,
         });
       } else {
-        const removedIds = new Set(
-          files
-            .filter(f => f.path === cleanPath || f.path.startsWith(`${cleanPath}/`))
-            .map(f => f.id)
+        // Offline folder delete: keep open file tabs inside the folder intact with recovery banner
+        const openFileIds = new Set(
+          openTabsRef.current
+            .filter(t => !t.kind || t.kind === 'file')
+            .map(t => t.fileId)
         );
-        setFiles(prev => prev.filter(f => !removedIds.has(f.id)));
-        setOpenTabs(prev => prev.filter(t => !removedIds.has(t.fileId)));
-        if (activeTabId && removedIds.has(activeTabId)) {
-          setActiveTabId(null);
-        }
+        setFiles(prev =>
+          prev.flatMap(f => {
+            const isMatch = f.path === cleanPath || f.path.startsWith(`${cleanPath}/`);
+            if (!isMatch) return [f];
+            if (!f.isDirectory && openFileIds.has(f.id)) {
+              return [
+                {
+                  ...f,
+                  hiddenFromExplorer: true,
+                  externalChange: {
+                    eventType: 'deleted',
+                    message:
+                      'This file was deleted from the Explorer. You can Save As a copy or close this tab.',
+                  },
+                },
+              ];
+            }
+            return [];
+          })
+        );
         notify(`Deleted folder ${cleanPath}`);
       }
     },
@@ -2158,7 +2358,6 @@ export default function App() {
       deleteCloudItem,
       cloudProvider,
       files,
-      activeTabId,
       notify,
     ]
   );
@@ -2969,6 +3168,8 @@ export default function App() {
       <MenuBar
         workspaceName={workspaceName}
         hasActiveFile={Boolean(activeFile)}
+        hasActiveTab={Boolean(activeTabId)}
+        openTabsCount={openTabs.length}
         isActiveFileUntitled={Boolean(activeFile?.isUntitled)}
         isActiveFileLoaded={Boolean(activeFile && activeFile.contentLoaded !== false && !activeFile.isLoadingContent)}
         dirtyFilesCount={dirtyFilesCount}
@@ -2984,6 +3185,10 @@ export default function App() {
         onSaveCurrent={() => handleSaveCurrent()}
         onSaveAs={() => handleOpenSaveAs()}
         onSaveAll={handleSaveAll}
+        onCloseActiveTab={() => {
+          if (activeTabId) handleCloseTab(activeTabId);
+        }}
+        onCloseAllTabs={handleCloseAllTabs}
         onOpenPreferences={handleOpenPreferences}
         onToggleSidebar={() => updateSettings({ sidebarOpen: !isSidebarOpen })}
         onOpenSearch={() => setIsSearchOpen(true)}
@@ -3200,6 +3405,7 @@ export default function App() {
       {/* Bottom Status Bar */}
       <StatusBar
         activeFile={activeFile}
+        activeTab={activeTab}
         cursorPos={cursorPos}
         selectionLength={selectionLength}
         tabSize={settings.tabSize}
