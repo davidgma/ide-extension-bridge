@@ -247,6 +247,61 @@ export const MediaViewer: React.FC<MediaViewerProps> = ({
   const effectiveMediaUrl =
     objectUrl || (file.binaryUrl && !file.binaryUrl.startsWith('data:') ? file.binaryUrl : null);
 
+  // Memoize the resolved image source so <img> stays stable across renders and re-syncs only when file payload changes
+  const imageSrc = useMemo(() => {
+    if (!isImg) return '';
+    if (file.binaryUrl) return file.binaryUrl;
+    if (isSvg) {
+      return `data:image/svg+xml;utf8,${encodeURIComponent(file.content)}`;
+    }
+    if (file.content && (file.encoding === 'base64' || file.isBinary)) {
+      return `data:${resolvedMime || 'image/png'};base64,${file.content}`;
+    }
+    return '';
+  }, [isImg, file.binaryUrl, isSvg, file.content, file.encoding, file.isBinary, resolvedMime]);
+
+  /**
+   * Reads intrinsic pixel dimensions from an <img> element (with SVG viewBox and rendered-box fallbacks)
+   * so synchronously-decoded data: URLs and cached images never miss their dimensions.
+   */
+  const syncImageDimensions = useCallback(
+    (target: HTMLImageElement | null, allowRenderedFallback = false) => {
+      if (!target) return;
+      let width = target.naturalWidth;
+      let height = target.naturalHeight;
+
+      if ((!width || !height) && isSvg) {
+        const parsed = parseSvgDimensions(file.content);
+        width = parsed?.width || 600;
+        height = parsed?.height || 450;
+      }
+
+      if ((!width || !height) && allowRenderedFallback) {
+        const rect = target.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) {
+          width = Math.round(rect.width);
+          height = Math.round(rect.height);
+        }
+      }
+
+      if (width > 0 && height > 0) {
+        setImgDimensions(prev =>
+          prev && prev.width === width && prev.height === height ? prev : { width, height }
+        );
+      }
+    },
+    [isSvg, file.content]
+  );
+
+  // Synchronously read dimensions if Chrome already decoded the data: URL or cached image before onLoad attached
+  useLayoutEffect(() => {
+    if (!isImg || showSvgCode) return;
+    const img = imageElementRef.current;
+    if (img && img.complete) {
+      syncImageDimensions(img);
+    }
+  }, [isImg, showSvgCode, imageSrc, syncImageDimensions]);
+
   // Derive the active image zoom synchronously so sticky fit modes update without a flash frame
   const displayedZoom = useMemo(() => {
     if (fitMode === 'manual') return manualZoom;
@@ -259,19 +314,6 @@ export const MediaViewer: React.FC<MediaViewerProps> = ({
 
   const displayedZoomRef = useRef(displayedZoom);
   displayedZoomRef.current = displayedZoom;
-
-  // Reset per-file viewer state when switching tabs (defaulting images to sticky Fit to screen)
-  useEffect(() => {
-    setManualZoom(1);
-    setFitMode('fit-screen');
-    setShowSvgCode(false);
-    setImgDimensions(null);
-    setIsDraggingPan(false);
-    dragPanRef.current = null;
-    pendingScrollAnchorRef.current = null;
-    setIsPlaying(false);
-    setCurrentTime(0);
-  }, [file.id]);
 
   // Measure the outer image viewport with ResizeObserver so sticky Fit modes react to window/sidebar resizes
   useEffect(() => {
@@ -295,7 +337,7 @@ export const MediaViewer: React.FC<MediaViewerProps> = ({
     const observer = new ResizeObserver(updateSize);
     observer.observe(viewport);
     return () => observer.disconnect();
-  }, [isImg, showSvgCode, file.id]);
+  }, [isImg, showSvgCode]);
 
   /**
    * Captures the image point currently under (clientX, clientY) — or the viewport center if omitted —
@@ -346,6 +388,10 @@ export const MediaViewer: React.FC<MediaViewerProps> = ({
 
   const handleZoomByFactor = useCallback(
     (factor: number, clientX?: number, clientY?: number) => {
+      // Fallback safeguard: ensure intrinsic dimensions are populated before applying zoom
+      if (!imgDimensions && imageElementRef.current) {
+        syncImageDimensions(imageElementRef.current, true);
+      }
       const current = displayedZoomRef.current;
       let next = clampZoom(current * factor);
       // Snap cleanly to 100% when stepping across 1.0 via toolbar buttons
@@ -356,11 +402,14 @@ export const MediaViewer: React.FC<MediaViewerProps> = ({
       setFitMode('manual');
       setManualZoom(next);
     },
-    [captureZoomAnchor]
+    [captureZoomAnchor, imgDimensions, syncImageDimensions]
   );
 
   const handleSetFitMode = useCallback(
     (nextMode: Exclude<ImageFitMode, 'manual'>) => {
+      if (!imgDimensions && imageElementRef.current) {
+        syncImageDimensions(imageElementRef.current, true);
+      }
       if (nextMode === 'actual') {
         captureZoomAnchor();
         setManualZoom(1);
@@ -369,7 +418,7 @@ export const MediaViewer: React.FC<MediaViewerProps> = ({
       }
       setFitMode(nextMode);
     },
-    [captureZoomAnchor]
+    [captureZoomAnchor, imgDimensions, syncImageDimensions]
   );
 
   // Attach a non-passive wheel listener so Ctrl/Cmd + Mouse Wheel zooms smoothly under the cursor
@@ -531,17 +580,6 @@ export const MediaViewer: React.FC<MediaViewerProps> = ({
       };
     }
   }, [isVideo, effectiveMediaUrl, file.name, isPlaying, duration]);
-
-  const getImageSource = () => {
-    if (file.binaryUrl) return file.binaryUrl;
-    if (isSvg) {
-      return `data:image/svg+xml;utf8,${encodeURIComponent(file.content)}`;
-    }
-    if (file.content && (file.encoding === 'base64' || file.isBinary)) {
-      return `data:${resolvedMime || 'image/png'};base64,${file.content}`;
-    }
-    return '';
-  };
 
   const handleDownload = () => {
     const link = document.createElement('a');
@@ -1148,23 +1186,11 @@ export const MediaViewer: React.FC<MediaViewerProps> = ({
             >
               <img
                 ref={imageElementRef}
-                src={getImageSource()}
+                src={imageSrc}
                 alt={file.name}
                 draggable={false}
                 onDragStart={e => e.preventDefault()}
-                onLoad={e => {
-                  const target = e.currentTarget;
-                  let width = target.naturalWidth;
-                  let height = target.naturalHeight;
-                  if ((!width || !height) && isSvg) {
-                    const parsed = parseSvgDimensions(file.content);
-                    width = parsed?.width || 600;
-                    height = parsed?.height || 450;
-                  }
-                  if (width > 0 && height > 0) {
-                    setImgDimensions({ width, height });
-                  }
-                }}
+                onLoad={e => syncImageDimensions(e.currentTarget, true)}
                 style={
                   renderedWidth && renderedHeight
                     ? {

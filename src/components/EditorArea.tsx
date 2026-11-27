@@ -627,6 +627,7 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
   if (isImg || isVid || isAud || isPdf || isExplicitBinary || isHeuristicBinary) {
     return (
       <MediaViewer
+        key={activeFile.id}
         file={activeFile}
         onRetryBase64={() => onRetryLoadFile(activeFile, 'base64')}
         canForceTextOpen={isHeuristicBinary}
