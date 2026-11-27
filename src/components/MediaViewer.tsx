@@ -11,9 +11,12 @@
  * - URL.createObjectURL: https://developer.mozilla.org/en-US/docs/Web/API/URL/createObjectURL_static
  * - HTMLMediaElement (<audio>/<video>): https://developer.mozilla.org/en-US/docs/Web/API/HTMLMediaElement
  * - Blob API: https://developer.mozilla.org/en-US/docs/Web/API/Blob
+ * - ResizeObserver API: https://developer.mozilla.org/en-US/docs/Web/API/ResizeObserver
+ * - Element.getBoundingClientRect: https://developer.mozilla.org/en-US/docs/Web/API/Element/getBoundingClientRect
+ * - HTMLImageElement.naturalWidth: https://developer.mozilla.org/en-US/docs/Web/API/HTMLImageElement/naturalWidth
  */
 
-import React, { useState, useRef, useEffect, useMemo } from 'react';
+import React, { useState, useRef, useEffect, useLayoutEffect, useMemo, useCallback } from 'react';
 import { CloudFile } from '../types/ide';
 import {
   ZoomIn,
@@ -34,6 +37,9 @@ import {
   RotateCw,
   AlertTriangle,
   Lock,
+  Maximize2,
+  ArrowLeftRight,
+  ArrowUpDown,
 } from 'lucide-react';
 import {
   getFileExtension,
@@ -90,6 +96,81 @@ function buildFileBlob(file: CloudFile, fallbackMime: string): Blob | null {
   return null;
 }
 
+type ImageFitMode = 'fit-screen' | 'fit-width' | 'fit-height' | 'actual' | 'manual';
+
+const MIN_IMAGE_ZOOM = 0.05;
+const MAX_IMAGE_ZOOM = 8;
+const ZOOM_BUTTON_FACTOR = 1.25;
+/** Outer viewport padding (p-6 => 48px) + card frame padding/border (p-4 + 2px => 34px) + 4px safety margin */
+const IMAGE_FIT_INSET = 86;
+/** Reserved scrollbar thickness when fitting one axis causes overflow along the perpendicular axis */
+const SCROLLBAR_RESERVE = 18;
+
+function clampZoom(value: number): number {
+  return Math.min(MAX_IMAGE_ZOOM, Math.max(MIN_IMAGE_ZOOM, value));
+}
+
+/**
+ * Extracts fallback intrinsic dimensions from an SVG's viewBox or width/height attributes
+ * when the browser reports naturalWidth/naturalHeight as 0 (common for viewBox-only SVGs).
+ */
+function parseSvgDimensions(svgText: string): { width: number; height: number } | null {
+  if (!svgText) return null;
+  const svgTagMatch = svgText.match(/<svg\b[^>]*>/i);
+  if (!svgTagMatch) return null;
+  const tag = svgTagMatch[0];
+
+  const viewBoxMatch = tag.match(/viewBox\s*=\s*["']\s*[-+]?[\d.]+\s+[-+]?[\d.]+\s+([\d.]+)\s+([\d.]+)\s*["']/i);
+  if (viewBoxMatch) {
+    const w = parseFloat(viewBoxMatch[1]);
+    const h = parseFloat(viewBoxMatch[2]);
+    if (w > 0 && h > 0) return { width: w, height: h };
+  }
+
+  const widthMatch = tag.match(/\bwidth\s*=\s*["']\s*([\d.]+)(?:px)?\s*["']/i);
+  const heightMatch = tag.match(/\bheight\s*=\s*["']\s*([\d.]+)(?:px)?\s*["']/i);
+  if (widthMatch && heightMatch) {
+    const w = parseFloat(widthMatch[1]);
+    const h = parseFloat(heightMatch[1]);
+    if (w > 0 && h > 0) return { width: w, height: h };
+  }
+
+  return null;
+}
+
+/**
+ * Computes the exact layout scale factor for sticky image fit modes using the outer
+ * viewport box dimensions (offsetWidth/offsetHeight) to avoid ResizeObserver scrollbar loops.
+ */
+function computeImageFitZoom(
+  mode: Exclude<ImageFitMode, 'manual'>,
+  natural: { width: number; height: number },
+  viewport: { width: number; height: number }
+): number {
+  if (mode === 'actual') return 1;
+
+  const availW = Math.max(40, viewport.width - IMAGE_FIT_INSET);
+  const availH = Math.max(40, viewport.height - IMAGE_FIT_INSET);
+
+  if (mode === 'fit-screen') {
+    // Cap at 100% so small icons/sprites open crisply at actual size without blurring
+    return clampZoom(Math.min(1, availW / natural.width, availH / natural.height));
+  }
+
+  if (mode === 'fit-width') {
+    const initialZoom = availW / natural.width;
+    const willOverflowVertically = natural.height * initialZoom > availH;
+    const effectiveAvailW = willOverflowVertically ? Math.max(40, availW - SCROLLBAR_RESERVE) : availW;
+    return clampZoom(effectiveAvailW / natural.width);
+  }
+
+  // mode === 'fit-height'
+  const initialZoom = availH / natural.height;
+  const willOverflowHorizontally = natural.width * initialZoom > availW;
+  const effectiveAvailH = willOverflowHorizontally ? Math.max(40, availH - SCROLLBAR_RESERVE) : availH;
+  return clampZoom(effectiveAvailH / natural.height);
+}
+
 export const MediaViewer: React.FC<MediaViewerProps> = ({
   file,
   onRetryBase64,
@@ -107,10 +188,29 @@ export const MediaViewer: React.FC<MediaViewerProps> = ({
   const formattedSize = formatFileSize(file.size);
 
   // Image controls state
-  const [zoom, setZoom] = useState(1);
+  const [manualZoom, setManualZoom] = useState(1);
+  const [fitMode, setFitMode] = useState<ImageFitMode>('fit-screen');
   const [showGrid, setShowGrid] = useState(true);
   const [showSvgCode, setShowSvgCode] = useState(false);
   const [imgDimensions, setImgDimensions] = useState<{ width: number; height: number } | null>(null);
+  const [viewportSize, setViewportSize] = useState<{ width: number; height: number } | null>(null);
+  const [isDraggingPan, setIsDraggingPan] = useState(false);
+
+  const imageViewportRef = useRef<HTMLDivElement>(null);
+  const imageElementRef = useRef<HTMLImageElement>(null);
+  const dragPanRef = useRef<{
+    startX: number;
+    startY: number;
+    startScrollLeft: number;
+    startScrollTop: number;
+  } | null>(null);
+  /** Stores the normalized (u, v) image coordinate and viewport offset to keep anchored across zoom changes */
+  const pendingScrollAnchorRef = useRef<{
+    u: number;
+    v: number;
+    focalOffsetX: number;
+    focalOffsetY: number;
+  } | null>(null);
 
   // Video controls state
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -147,14 +247,174 @@ export const MediaViewer: React.FC<MediaViewerProps> = ({
   const effectiveMediaUrl =
     objectUrl || (file.binaryUrl && !file.binaryUrl.startsWith('data:') ? file.binaryUrl : null);
 
-  // Reset per-file viewer state when switching tabs
+  // Derive the active image zoom synchronously so sticky fit modes update without a flash frame
+  const displayedZoom = useMemo(() => {
+    if (fitMode === 'manual') return manualZoom;
+    if (fitMode === 'actual') return 1;
+    if (imgDimensions && viewportSize) {
+      return computeImageFitZoom(fitMode, imgDimensions, viewportSize);
+    }
+    return 1;
+  }, [fitMode, manualZoom, imgDimensions, viewportSize]);
+
+  const displayedZoomRef = useRef(displayedZoom);
+  displayedZoomRef.current = displayedZoom;
+
+  // Reset per-file viewer state when switching tabs (defaulting images to sticky Fit to screen)
   useEffect(() => {
-    setZoom(1);
+    setManualZoom(1);
+    setFitMode('fit-screen');
     setShowSvgCode(false);
     setImgDimensions(null);
+    setIsDraggingPan(false);
+    dragPanRef.current = null;
+    pendingScrollAnchorRef.current = null;
     setIsPlaying(false);
     setCurrentTime(0);
   }, [file.id]);
+
+  // Measure the outer image viewport with ResizeObserver so sticky Fit modes react to window/sidebar resizes
+  useEffect(() => {
+    if (!isImg || showSvgCode) return;
+    const viewport = imageViewportRef.current;
+    if (!viewport) return;
+
+    const updateSize = () => {
+      const nextWidth = viewport.offsetWidth;
+      const nextHeight = viewport.offsetHeight;
+      if (nextWidth <= 0 || nextHeight <= 0) return;
+      setViewportSize(prev => {
+        if (prev && Math.abs(prev.width - nextWidth) <= 1 && Math.abs(prev.height - nextHeight) <= 1) {
+          return prev;
+        }
+        return { width: nextWidth, height: nextHeight };
+      });
+    };
+
+    updateSize();
+    const observer = new ResizeObserver(updateSize);
+    observer.observe(viewport);
+    return () => observer.disconnect();
+  }, [isImg, showSvgCode, file.id]);
+
+  /**
+   * Captures the image point currently under (clientX, clientY) — or the viewport center if omitted —
+   * so useLayoutEffect can restore that exact focal point immediately after React applies the new layout size.
+   */
+  const captureZoomAnchor = useCallback((clientX?: number, clientY?: number) => {
+    const viewport = imageViewportRef.current;
+    const img = imageElementRef.current;
+    if (!viewport || !img) return;
+
+    const vpRect = viewport.getBoundingClientRect();
+    const imgRect = img.getBoundingClientRect();
+    if (imgRect.width <= 0 || imgRect.height <= 0) return;
+
+    const focalClientX = clientX ?? vpRect.left + viewport.clientWidth / 2;
+    const focalClientY = clientY ?? vpRect.top + viewport.clientHeight / 2;
+
+    pendingScrollAnchorRef.current = {
+      u: (focalClientX - imgRect.left) / imgRect.width,
+      v: (focalClientY - imgRect.top) / imgRect.height,
+      focalOffsetX: focalClientX - vpRect.left,
+      focalOffsetY: focalClientY - vpRect.top,
+    };
+  }, []);
+
+  // Re-align scroll position to the captured focal point right after DOM layout updates to the new zoom size
+  useLayoutEffect(() => {
+    const anchor = pendingScrollAnchorRef.current;
+    if (!anchor) return;
+    pendingScrollAnchorRef.current = null;
+
+    const viewport = imageViewportRef.current;
+    const img = imageElementRef.current;
+    if (!viewport || !img) return;
+
+    const vpRect = viewport.getBoundingClientRect();
+    const imgRect = img.getBoundingClientRect();
+    if (imgRect.width <= 0 || imgRect.height <= 0) return;
+
+    const currentPointX = imgRect.left + anchor.u * imgRect.width;
+    const currentPointY = imgRect.top + anchor.v * imgRect.height;
+    const targetX = vpRect.left + anchor.focalOffsetX;
+    const targetY = vpRect.top + anchor.focalOffsetY;
+
+    viewport.scrollLeft += currentPointX - targetX;
+    viewport.scrollTop += currentPointY - targetY;
+  }, [displayedZoom]);
+
+  const handleZoomByFactor = useCallback(
+    (factor: number, clientX?: number, clientY?: number) => {
+      const current = displayedZoomRef.current;
+      let next = clampZoom(current * factor);
+      // Snap cleanly to 100% when stepping across 1.0 via toolbar buttons
+      if (clientX === undefined && ((current < 0.99 && next > 1.01) || (current > 1.01 && next < 0.99))) {
+        next = 1;
+      }
+      captureZoomAnchor(clientX, clientY);
+      setFitMode('manual');
+      setManualZoom(next);
+    },
+    [captureZoomAnchor]
+  );
+
+  const handleSetFitMode = useCallback(
+    (nextMode: Exclude<ImageFitMode, 'manual'>) => {
+      if (nextMode === 'actual') {
+        captureZoomAnchor();
+        setManualZoom(1);
+      } else {
+        pendingScrollAnchorRef.current = null;
+      }
+      setFitMode(nextMode);
+    },
+    [captureZoomAnchor]
+  );
+
+  // Attach a non-passive wheel listener so Ctrl/Cmd + Mouse Wheel zooms smoothly under the cursor
+  useEffect(() => {
+    if (!isImg || showSvgCode) return;
+    const viewport = imageViewportRef.current;
+    if (!viewport) return;
+
+    const handleWheel = (e: WheelEvent) => {
+      if (!e.ctrlKey && !e.metaKey) return;
+      e.preventDefault();
+      // Scale smoothly for both discrete mouse wheel notches and trackpad pinch gestures
+      const intensity = Math.min(0.35, Math.max(0.06, Math.abs(e.deltaY) * 0.002));
+      const factor = e.deltaY < 0 ? 1 + intensity : 1 / (1 + intensity);
+      handleZoomByFactor(factor, e.clientX, e.clientY);
+    };
+
+    viewport.addEventListener('wheel', handleWheel, { passive: false });
+    return () => viewport.removeEventListener('wheel', handleWheel);
+  }, [isImg, showSvgCode, file.id, handleZoomByFactor]);
+
+  // Handle global mousemove/mouseup while click-and-drag panning a zoomed image
+  useEffect(() => {
+    if (!isDraggingPan) return;
+
+    const handleMouseMove = (e: MouseEvent) => {
+      const drag = dragPanRef.current;
+      const viewport = imageViewportRef.current;
+      if (!drag || !viewport) return;
+      viewport.scrollLeft = drag.startScrollLeft - (e.clientX - drag.startX);
+      viewport.scrollTop = drag.startScrollTop - (e.clientY - drag.startY);
+    };
+
+    const handleMouseUp = () => {
+      dragPanRef.current = null;
+      setIsDraggingPan(false);
+    };
+
+    window.addEventListener('mousemove', handleMouseMove);
+    window.addEventListener('mouseup', handleMouseUp);
+    return () => {
+      window.removeEventListener('mousemove', handleMouseMove);
+      window.removeEventListener('mouseup', handleMouseUp);
+    };
+  }, [isDraggingPan]);
 
   // Keep native <video> element synchronized with React playback controls
   useEffect(() => {
@@ -684,68 +944,160 @@ export const MediaViewer: React.FC<MediaViewerProps> = ({
   }
 
   // 5. Image File Rendering
+  const renderedWidth = imgDimensions ? Math.max(1, Math.round(imgDimensions.width * displayedZoom)) : null;
+  const renderedHeight = imgDimensions ? Math.max(1, Math.round(imgDimensions.height * displayedZoom)) : null;
+  const canPan = Boolean(
+    renderedWidth &&
+      renderedHeight &&
+      viewportSize &&
+      (renderedWidth + IMAGE_FIT_INSET - 4 > viewportSize.width ||
+        renderedHeight + IMAGE_FIT_INSET - 4 > viewportSize.height)
+  );
+
+  const handleImageMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (e.button !== 0 || showSvgCode || !canPan) return;
+    const viewport = imageViewportRef.current;
+    if (!viewport) return;
+
+    // Ignore clicks on the native scrollbars so scrollbar thumb dragging works normally
+    const vpRect = viewport.getBoundingClientRect();
+    if (e.clientX >= vpRect.left + viewport.clientWidth || e.clientY >= vpRect.top + viewport.clientHeight) {
+      return;
+    }
+
+    e.preventDefault();
+    dragPanRef.current = {
+      startX: e.clientX,
+      startY: e.clientY,
+      startScrollLeft: viewport.scrollLeft,
+      startScrollTop: viewport.scrollTop,
+    };
+    setIsDraggingPan(true);
+  };
+
   return (
     <div className="h-full w-full flex flex-col bg-slate-50 dark:bg-[#141416] select-auto">
       {/* Top Toolbar */}
-      <div className="flex items-center justify-between px-4 py-2 bg-white dark:bg-zinc-900 border-b border-slate-200 dark:border-zinc-800 text-xs text-slate-700 dark:text-zinc-300">
-        <div className="flex items-center gap-2">
-          <ImageIcon className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
-          <span className="font-semibold text-slate-900 dark:text-white">{file.name}</span>
-          <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-zinc-800 text-[10px] font-mono text-emerald-700 dark:text-emerald-400">
+      <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 bg-white dark:bg-zinc-900 border-b border-slate-200 dark:border-zinc-800 text-xs text-slate-700 dark:text-zinc-300 shrink-0">
+        <div className="flex items-center gap-2 min-w-0">
+          <ImageIcon className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+          <span className="font-semibold text-slate-900 dark:text-white truncate">{file.name}</span>
+          <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-zinc-800 text-[10px] font-mono text-emerald-700 dark:text-emerald-400 shrink-0">
             {ext}
           </span>
           {imgDimensions && (
-            <span className="text-slate-500 dark:text-zinc-500 font-mono text-[11px]">
+            <span className="text-slate-500 dark:text-zinc-500 font-mono text-[11px] shrink-0">
               ({imgDimensions.width} × {imgDimensions.height}px)
             </span>
           )}
         </div>
 
         {/* Actions */}
-        <div className="flex items-center gap-1.5">
+        <div className="flex items-center gap-1 shrink-0">
           {isSvg && (
-            <button
-              onClick={() => setShowSvgCode(!showSvgCode)}
-              className={`flex items-center gap-1 px-2.5 py-1 rounded transition text-xs ${
-                showSvgCode
-                  ? 'bg-emerald-600 text-white font-semibold'
-                  : 'bg-slate-100 dark:bg-zinc-800 hover:bg-slate-200 dark:hover:bg-zinc-700 text-slate-700 dark:text-zinc-200'
-              }`}
-            >
-              <Code className="w-3.5 h-3.5" />
-              <span>{showSvgCode ? 'Preview' : 'View SVG Code'}</span>
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={() => setShowSvgCode(!showSvgCode)}
+                className={`flex items-center gap-1 px-2.5 py-1 rounded transition text-xs ${
+                  showSvgCode
+                    ? 'bg-emerald-600 text-white font-semibold'
+                    : 'bg-slate-100 dark:bg-zinc-800 hover:bg-slate-200 dark:hover:bg-zinc-700 text-slate-700 dark:text-zinc-200'
+                }`}
+              >
+                <Code className="w-3.5 h-3.5" />
+                <span>{showSvgCode ? 'Preview' : 'View SVG Code'}</span>
+              </button>
+              <div className="h-4 w-px bg-slate-300 dark:bg-zinc-700 mx-1" />
+            </>
           )}
+
+          {/* Incremental Zoom Controls */}
+          <button
+            type="button"
+            disabled={showSvgCode}
+            onClick={() => handleZoomByFactor(1 / ZOOM_BUTTON_FACTOR)}
+            className="p-1.5 hover:bg-slate-100 dark:hover:bg-zinc-800 rounded text-slate-600 dark:text-zinc-300 transition disabled:opacity-40 disabled:cursor-not-allowed"
+            title="Zoom Out (Ctrl + Scroll Down)"
+          >
+            <ZoomOut className="w-4 h-4" />
+          </button>
+          <span className="font-mono text-[11px] text-slate-600 dark:text-zinc-300 min-w-[46px] text-center">
+            {Math.round(displayedZoom * 100)}%
+          </span>
+          <button
+            type="button"
+            disabled={showSvgCode}
+            onClick={() => handleZoomByFactor(ZOOM_BUTTON_FACTOR)}
+            className="p-1.5 hover:bg-slate-100 dark:hover:bg-zinc-800 rounded text-slate-600 dark:text-zinc-300 transition disabled:opacity-40 disabled:cursor-not-allowed"
+            title="Zoom In (Ctrl + Scroll Up)"
+          >
+            <ZoomIn className="w-4 h-4" />
+          </button>
+
+          <div className="h-4 w-px bg-slate-300 dark:bg-zinc-700 mx-1" />
+
+          {/* Fit Mode & Actual Size Controls */}
+          <button
+            type="button"
+            disabled={showSvgCode}
+            onClick={() => handleSetFitMode('fit-screen')}
+            className={`p-1.5 rounded transition disabled:opacity-40 disabled:cursor-not-allowed ${
+              fitMode === 'fit-screen'
+                ? 'bg-blue-100 dark:bg-blue-950/80 text-blue-700 dark:text-blue-300'
+                : 'text-slate-600 dark:text-zinc-300 hover:bg-slate-100 dark:hover:bg-zinc-800'
+            }`}
+            title="Fit to Screen (no upscaling)"
+          >
+            <Maximize2 className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            disabled={showSvgCode}
+            onClick={() => handleSetFitMode('fit-width')}
+            className={`p-1.5 rounded transition disabled:opacity-40 disabled:cursor-not-allowed ${
+              fitMode === 'fit-width'
+                ? 'bg-blue-100 dark:bg-blue-950/80 text-blue-700 dark:text-blue-300'
+                : 'text-slate-600 dark:text-zinc-300 hover:bg-slate-100 dark:hover:bg-zinc-800'
+            }`}
+            title="Fit Width"
+          >
+            <ArrowLeftRight className="w-4 h-4" />
+          </button>
+          <button
+            type="button"
+            disabled={showSvgCode}
+            onClick={() => handleSetFitMode('fit-height')}
+            className={`p-1.5 rounded transition disabled:opacity-40 disabled:cursor-not-allowed ${
+              fitMode === 'fit-height'
+                ? 'bg-blue-100 dark:bg-blue-950/80 text-blue-700 dark:text-blue-300'
+                : 'text-slate-600 dark:text-zinc-300 hover:bg-slate-100 dark:hover:bg-zinc-800'
+            }`}
+            title="Fit Height"
+          >
+            <ArrowUpDown className="w-4 h-4" />
+          </button>
+          <button
+            type="button"
+            disabled={showSvgCode}
+            onClick={() => handleSetFitMode('actual')}
+            className={`p-1.5 rounded transition disabled:opacity-40 disabled:cursor-not-allowed ${
+              fitMode === 'actual'
+                ? 'bg-blue-100 dark:bg-blue-950/80 text-blue-700 dark:text-blue-300'
+                : 'text-slate-600 dark:text-zinc-300 hover:bg-slate-100 dark:hover:bg-zinc-800'
+            }`}
+            title="Actual Size (100%)"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+          </button>
 
           <div className="h-4 w-px bg-slate-300 dark:bg-zinc-700 mx-1" />
 
           <button
-            onClick={() => setZoom(z => Math.max(0.2, z - 0.2))}
-            className="p-1.5 hover:bg-slate-100 dark:hover:bg-zinc-800 rounded text-slate-600 dark:text-zinc-300 transition"
-            title="Zoom Out"
-          >
-            <ZoomOut className="w-4 h-4" />
-          </button>
-          <span className="font-mono text-[11px] text-slate-500 dark:text-zinc-400 min-w-[45px] text-center">
-            {Math.round(zoom * 100)}%
-          </span>
-          <button
-            onClick={() => setZoom(z => Math.min(4, z + 0.2))}
-            className="p-1.5 hover:bg-slate-100 dark:hover:bg-zinc-800 rounded text-slate-600 dark:text-zinc-300 transition"
-            title="Zoom In"
-          >
-            <ZoomIn className="w-4 h-4" />
-          </button>
-          <button
-            onClick={() => setZoom(1)}
-            className="p-1.5 hover:bg-slate-100 dark:hover:bg-zinc-800 rounded text-slate-600 dark:text-zinc-300 transition"
-            title="Reset Zoom"
-          >
-            <RotateCcw className="w-3.5 h-3.5" />
-          </button>
-          <button
+            type="button"
+            disabled={showSvgCode}
             onClick={() => setShowGrid(!showGrid)}
-            className={`p-1.5 rounded transition ${
+            className={`p-1.5 rounded transition disabled:opacity-40 disabled:cursor-not-allowed ${
               showGrid
                 ? 'bg-slate-200 dark:bg-zinc-800 text-emerald-600 dark:text-emerald-400'
                 : 'text-slate-500 dark:text-zinc-400 hover:bg-slate-100 dark:hover:bg-zinc-800'
@@ -755,6 +1107,7 @@ export const MediaViewer: React.FC<MediaViewerProps> = ({
             <Grid className="w-4 h-4" />
           </button>
           <button
+            type="button"
             onClick={handleDownload}
             className="p-1.5 hover:bg-slate-100 dark:hover:bg-zinc-800 rounded text-slate-600 dark:text-zinc-300 transition"
             title="Download Image"
@@ -765,44 +1118,72 @@ export const MediaViewer: React.FC<MediaViewerProps> = ({
       </div>
 
       {/* Main Image Area or SVG Code */}
-      <div className="flex-1 relative overflow-auto flex items-center justify-center p-8 bg-slate-100 dark:bg-[#0a0a0c]">
-        {showSvgCode ? (
-          <div className="w-full h-full p-4 overflow-auto">
-            <pre className="text-xs font-mono text-emerald-700 dark:text-emerald-300 bg-white dark:bg-zinc-950 p-6 rounded-xl border border-slate-200 dark:border-zinc-800 leading-relaxed select-text">
-              <code>{file.content}</code>
-            </pre>
-          </div>
-        ) : (
-          <div
-            className={`relative rounded-xl border border-slate-300 dark:border-zinc-800/80 p-6 transition-all duration-200 flex items-center justify-center shadow-xl ${
-              showGrid
-                ? 'bg-[linear-gradient(45deg,#e2e8f0_25%,transparent_25%),linear-gradient(-45deg,#e2e8f0_25%,transparent_25%),linear-gradient(45deg,transparent_75%,#e2e8f0_75%),linear-gradient(-45deg,transparent_75%,#e2e8f0_75%)] dark:bg-[linear-gradient(45deg,#1f1f23_25%,transparent_25%),linear-gradient(-45deg,#1f1f23_25%,transparent_25%),linear-gradient(45deg,transparent_75%,#1f1f23_75%),linear-gradient(-45deg,transparent_75%,#1f1f23_75%)] bg-[size:20px_20px] bg-white dark:bg-[#141416]'
-                : 'bg-white dark:bg-zinc-900/60'
-            }`}
-            style={{
-              transform: `scale(${zoom})`,
-              transformOrigin: 'center center',
-            }}
-          >
-            {isSvg ? (
-              <div
-                dangerouslySetInnerHTML={{ __html: file.content }}
-                className="max-w-[650px] max-h-[480px] drop-shadow-lg"
-              />
-            ) : (
+      {showSvgCode ? (
+        <div className="flex-1 min-h-0 overflow-auto p-4 bg-slate-100 dark:bg-[#0a0a0c]">
+          <pre className="text-xs font-mono text-emerald-700 dark:text-emerald-300 bg-white dark:bg-zinc-950 p-6 rounded-xl border border-slate-200 dark:border-zinc-800 leading-relaxed select-text">
+            <code>{file.content}</code>
+          </pre>
+        </div>
+      ) : (
+        <div
+          ref={imageViewportRef}
+          onMouseDown={handleImageMouseDown}
+          className={`flex-1 min-h-0 relative overflow-auto bg-slate-100 dark:bg-[#0a0a0c] ${
+            isDraggingPan ? 'cursor-grabbing' : canPan ? 'cursor-grab' : ''
+          }`}
+        >
+          {/*
+            Using a min-w-full min-h-full w-max flex wrapper with m-auto on the inner card
+            centers images smaller than the viewport while keeping oversized zoomed images
+            anchored cleanly in positive scroll coordinates (scrollTop >= 0, scrollLeft >= 0)
+            so all four edges (top, bottom, left, right) remain fully scrollable.
+          */}
+          <div className="min-w-full min-h-full w-max flex p-6 box-border">
+            <div
+              className={`m-auto relative rounded-xl border border-slate-300 dark:border-zinc-800/80 p-4 flex items-center justify-center shadow-xl shrink-0 ${
+                showGrid
+                  ? 'bg-[linear-gradient(45deg,#e2e8f0_25%,transparent_25%),linear-gradient(-45deg,#e2e8f0_25%,transparent_25%),linear-gradient(45deg,transparent_75%,#e2e8f0_75%),linear-gradient(-45deg,transparent_75%,#e2e8f0_75%)] dark:bg-[linear-gradient(45deg,#1f1f23_25%,transparent_25%),linear-gradient(-45deg,#1f1f23_25%,transparent_25%),linear-gradient(45deg,transparent_75%,#1f1f23_75%),linear-gradient(-45deg,transparent_75%,#1f1f23_75%)] bg-[size:20px_20px] bg-white dark:bg-[#141416]'
+                  : 'bg-white dark:bg-zinc-900/60'
+              }`}
+            >
               <img
+                ref={imageElementRef}
                 src={getImageSource()}
                 alt={file.name}
+                draggable={false}
+                onDragStart={e => e.preventDefault()}
                 onLoad={e => {
                   const target = e.currentTarget;
-                  setImgDimensions({ width: target.naturalWidth, height: target.naturalHeight });
+                  let width = target.naturalWidth;
+                  let height = target.naturalHeight;
+                  if ((!width || !height) && isSvg) {
+                    const parsed = parseSvgDimensions(file.content);
+                    width = parsed?.width || 600;
+                    height = parsed?.height || 450;
+                  }
+                  if (width > 0 && height > 0) {
+                    setImgDimensions({ width, height });
+                  }
                 }}
-                className="max-w-full max-h-[70vh] object-contain rounded"
+                style={
+                  renderedWidth && renderedHeight
+                    ? {
+                        width: `${renderedWidth}px`,
+                        height: `${renderedHeight}px`,
+                        maxWidth: 'none',
+                        maxHeight: 'none',
+                      }
+                    : {
+                        maxWidth: '100%',
+                        maxHeight: '70vh',
+                      }
+                }
+                className="block rounded"
               />
-            )}
+            </div>
           </div>
-        )}
-      </div>
+        </div>
+      )}
     </div>
   );
 };
