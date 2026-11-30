@@ -43,12 +43,17 @@ export type ShortcutCommandId =
   | 'view.systemShortcuts'
   | 'view.customShortcuts'
   | 'view.commandPalette'
+  | 'go.nextTab'
+  | 'go.previousTab'
+  | 'go.moveLineDown'
+  | 'go.moveLineUp'
+  | 'go.goToLine'
   | 'bridge.status'
   | 'bridge.interactionsLog'
   | 'help.bridgeDocs'
   | 'help.about';
 
-export type ShortcutCategory = 'File' | 'Edit' | 'View' | 'Bridge' | 'Help';
+export type ShortcutCategory = 'File' | 'Edit' | 'View' | 'Go' | 'Bridge' | 'Help';
 
 export interface ShortcutCommandDefinition {
   id: ShortcutCommandId;
@@ -309,6 +314,44 @@ export const IDE_SHORTCUT_COMMANDS: readonly ShortcutCommandDefinition[] = [
     secondaryShortcuts: ['F1'],
   },
 
+  // Go menu (activated by Alt+G)
+  {
+    id: 'go.nextTab',
+    category: 'Go',
+    label: 'Next tab',
+    description: 'Switch to the next open tab (wraps around to the first tab)',
+    defaultShortcut: 'Alt+Down',
+  },
+  {
+    id: 'go.previousTab',
+    category: 'Go',
+    label: 'Previous tab',
+    description: 'Switch to the previous open tab (wraps around to the last tab)',
+    defaultShortcut: 'Alt+Up',
+  },
+  {
+    id: 'go.moveLineDown',
+    category: 'Go',
+    label: 'Move line down',
+    description: 'Move the current line or selected lines down by one line in the editor',
+    defaultShortcut: 'Ctrl+Shift+Down',
+  },
+  {
+    id: 'go.moveLineUp',
+    category: 'Go',
+    label: 'Move line up',
+    description: 'Move the current line or selected lines up by one line in the editor',
+    defaultShortcut: 'Ctrl+Shift+Up',
+  },
+  {
+    id: 'go.goToLine',
+    category: 'Go',
+    label: 'Go to line',
+    description: 'Jump to a specific line number in the active text editor',
+    defaultShortcut: 'Alt+G G',
+    silentAliases: ['Ctrl+G'],
+  },
+
   // Bridge menu
   {
     id: 'bridge.status',
@@ -357,10 +400,8 @@ export const MONACO_BUILT_IN_SHORTCUTS: ReadonlyArray<{ shortcut: string; descri
   { shortcut: 'Ctrl+H', description: 'Find and replace within the active editor' },
   { shortcut: 'Shift+Alt+F', description: 'Format the active document' },
   { shortcut: 'Ctrl+/', description: 'Toggle line comment' },
-  { shortcut: 'Alt+Up / Alt+Down', description: 'Move current line up or down' },
   { shortcut: 'Shift+Alt+Down', description: 'Duplicate current line below' },
   { shortcut: 'Ctrl+D', description: 'Add next occurrence to multi-cursor selection' },
-  { shortcut: 'Ctrl+G', description: 'Go to specific line number' },
   { shortcut: 'Ctrl+Shift+K', description: 'Delete current line' },
 ];
 
@@ -383,6 +424,10 @@ function normalizeBaseKeyToken(rawKey: string): string {
   if (lower === 'tab') return 'Tab';
   if (lower === 'backspace') return 'Backspace';
   if (lower === 'delete' || lower === 'del') return 'Delete';
+  if (lower === 'arrowup' || lower === 'up') return 'Up';
+  if (lower === 'arrowdown' || lower === 'down') return 'Down';
+  if (lower === 'arrowleft' || lower === 'left') return 'Left';
+  if (lower === 'arrowright' || lower === 'right') return 'Right';
   if (/^f([1-9]|1[0-2])$/.test(lower)) return lower.toUpperCase();
   if (trimmed.length === 1) return trimmed.toUpperCase();
   return trimmed[0].toUpperCase() + trimmed.slice(1);
@@ -470,6 +515,14 @@ export function formatKeyEventStep(e: KeyboardEvent): string | null {
     baseKey = '\\';
   } else if (e.code === 'Space') {
     baseKey = 'Space';
+  } else if (e.code === 'ArrowUp') {
+    baseKey = 'Up';
+  } else if (e.code === 'ArrowDown') {
+    baseKey = 'Down';
+  } else if (e.code === 'ArrowLeft') {
+    baseKey = 'Left';
+  } else if (e.code === 'ArrowRight') {
+    baseKey = 'Right';
   } else if (e.code && /^F([1-9]|1[0-2])$/.test(e.code)) {
     baseKey = e.code;
   } else {

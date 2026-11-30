@@ -49,6 +49,7 @@ const CATEGORIES: ReadonlyArray<'All' | ShortcutCategory> = [
   'File',
   'Edit',
   'View',
+  'Go',
   'Bridge',
   'Help',
 ];

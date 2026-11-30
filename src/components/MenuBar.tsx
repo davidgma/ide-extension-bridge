@@ -44,11 +44,16 @@ import {
   RefreshCw,
   Keyboard,
   Sliders,
+  ArrowDown,
+  ArrowUp,
+  ArrowDownToLine,
+  ArrowUpToLine,
+  Hash,
 } from 'lucide-react';
 import { CloudProvider, H2DriveStatus } from '../types/ide';
 import { getEffectivePrimaryShortcut, ShortcutCommandId } from '../utils/shortcuts';
 
-type TopMenuKey = 'file' | 'edit' | 'view' | 'bridge' | 'help';
+export type TopMenuKey = 'file' | 'edit' | 'view' | 'go' | 'bridge' | 'help';
 type SubMenuKey = 'file-new' | 'file-open-drive' | 'view-shortcuts' | null;
 
 export type EditorMenuAction =
@@ -79,6 +84,9 @@ interface MenuBarProps {
   wordWrap: boolean;
   minimap: boolean;
   customShortcuts: Record<string, string>;
+  /** Optional controlled top-level menu state (used so Alt+G can activate the Go menu from App) */
+  openMenu?: TopMenuKey | null;
+  onOpenMenuChange?: (menu: TopMenuKey | null) => void;
   onOpenCommandPalette: () => void;
   onNewTextFile: () => void;
   onNewMarkdownFile: () => void;
@@ -101,6 +109,11 @@ interface MenuBarProps {
   onToggleMinimap: () => void;
   onOpenSystemShortcuts: () => void;
   onOpenCustomShortcuts: () => void;
+  onNextTab: () => void;
+  onPreviousTab: () => void;
+  onMoveLineDown: () => void;
+  onMoveLineUp: () => void;
+  onGoToLine: () => void;
   onOpenBridgeStatus: () => void;
   onOpenBridgeDebugger: () => void;
   onOpenBridgeDocs: () => void;
@@ -137,6 +150,8 @@ export const MenuBar: React.FC<MenuBarProps> = ({
   wordWrap,
   minimap,
   customShortcuts,
+  openMenu: controlledOpenMenu,
+  onOpenMenuChange,
   onOpenCommandPalette,
   onNewTextFile,
   onNewMarkdownFile,
@@ -159,13 +174,28 @@ export const MenuBar: React.FC<MenuBarProps> = ({
   onToggleMinimap,
   onOpenSystemShortcuts,
   onOpenCustomShortcuts,
+  onNextTab,
+  onPreviousTab,
+  onMoveLineDown,
+  onMoveLineUp,
+  onGoToLine,
   onOpenBridgeStatus,
   onOpenBridgeDebugger,
   onOpenBridgeDocs,
   onOpenAbout,
 }) => {
-  const [openMenu, setOpenMenu] = useState<TopMenuKey | null>(null);
+  const [internalOpenMenu, setInternalOpenMenu] = useState<TopMenuKey | null>(null);
+  const openMenu = controlledOpenMenu !== undefined ? controlledOpenMenu : internalOpenMenu;
+  const setOpenMenu = (next: TopMenuKey | null | ((prev: TopMenuKey | null) => TopMenuKey | null)) => {
+    const resolved = typeof next === 'function' ? next(openMenu) : next;
+    if (controlledOpenMenu === undefined) {
+      setInternalOpenMenu(resolved);
+    }
+    onOpenMenuChange?.(resolved);
+  };
+
   const [openSubMenu, setOpenSubMenu] = useState<SubMenuKey>(null);
+  const [goHighlightIndex, setGoHighlightIndex] = useState<number>(-1);
   const menuContainerRef = useRef<HTMLDivElement>(null);
 
   const shortcutFor = (id: ShortcutCommandId) => getEffectivePrimaryShortcut(id, customShortcuts);
@@ -219,6 +249,100 @@ export const MenuBar: React.FC<MenuBarProps> = ({
   const canSaveAsCurrentFile = hasActiveFile && isActiveFileLoaded && !isSaving;
   const canSaveAllFiles = dirtyFilesCount > 0 && !isSaving && !isReadOnly && canSave;
   const canModifyText = hasActiveTextEditor && !isReadOnly;
+  const canSwitchTabs = openTabsCount > 1;
+
+  // Ordered Go menu entries used for both rendering and Alt+G keyboard arrow/Enter navigation
+  const goMenuItems = [
+    {
+      id: 'go.nextTab' as ShortcutCommandId,
+      label: 'Next tab',
+      disabled: !canSwitchTabs,
+      icon: <ArrowDown className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />,
+      action: onNextTab,
+    },
+    {
+      id: 'go.previousTab' as ShortcutCommandId,
+      label: 'Previous tab',
+      disabled: !canSwitchTabs,
+      icon: <ArrowUp className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />,
+      action: onPreviousTab,
+    },
+    {
+      id: 'go.moveLineDown' as ShortcutCommandId,
+      label: 'Move line down',
+      disabled: !canModifyText,
+      icon: <ArrowDownToLine className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />,
+      action: onMoveLineDown,
+    },
+    {
+      id: 'go.moveLineUp' as ShortcutCommandId,
+      label: 'Move line up',
+      disabled: !canModifyText,
+      icon: <ArrowUpToLine className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />,
+      action: onMoveLineUp,
+    },
+    {
+      id: 'go.goToLine' as ShortcutCommandId,
+      label: 'Go to line',
+      disabled: !hasActiveTextEditor,
+      icon: <Hash className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />,
+      action: onGoToLine,
+    },
+  ];
+
+  // Reset Go menu keyboard highlight to the first enabled item whenever the Go menu opens
+  useEffect(() => {
+    if (openMenu !== 'go') {
+      setGoHighlightIndex(-1);
+      return;
+    }
+    const firstEnabled = goMenuItems.findIndex(item => !item.disabled);
+    setGoHighlightIndex(firstEnabled);
+  }, [openMenu, canSwitchTabs, canModifyText, hasActiveTextEditor]);
+
+  // Allow keyboard ArrowUp / ArrowDown / Enter navigation while the Go menu is open (activated via Alt+G)
+  useEffect(() => {
+    if (openMenu !== 'go') return;
+
+    const handleGoMenuKeyDown = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.altKey || e.metaKey || e.shiftKey) return;
+
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        e.stopPropagation();
+        const enabledIndices = goMenuItems
+          .map((item, idx) => (item.disabled ? -1 : idx))
+          .filter(idx => idx !== -1);
+        if (enabledIndices.length === 0) return;
+
+        setGoHighlightIndex(prev => {
+          const currentPos = enabledIndices.indexOf(prev);
+          if (currentPos === -1) {
+            return e.key === 'ArrowDown'
+              ? enabledIndices[0]
+              : enabledIndices[enabledIndices.length - 1];
+          }
+          const delta = e.key === 'ArrowDown' ? 1 : -1;
+          const nextPos = (currentPos + delta + enabledIndices.length) % enabledIndices.length;
+          return enabledIndices[nextPos];
+        });
+        return;
+      }
+
+      if (e.key === 'Enter' && goHighlightIndex >= 0) {
+        const selected = goMenuItems[goHighlightIndex];
+        if (selected && !selected.disabled) {
+          e.preventDefault();
+          e.stopPropagation();
+          closeAllMenus();
+          selected.action();
+        }
+      }
+    };
+
+    window.addEventListener('keydown', handleGoMenuKeyDown, true);
+    return () => window.removeEventListener('keydown', handleGoMenuKeyDown, true);
+  }, [openMenu, goHighlightIndex, canSwitchTabs, canModifyText, hasActiveTextEditor, onNextTab, onPreviousTab, onMoveLineDown, onMoveLineUp, onGoToLine]);
 
   const menuButtonClass = (key: TopMenuKey) =>
     `px-2.5 py-1 rounded text-xs font-medium transition ${
@@ -871,6 +995,54 @@ export const MenuBar: React.FC<MenuBarProps> = ({
                   </div>
                 )}
               </div>
+            </div>
+          )}
+        </div>
+
+        {/* Go Menu (activated by Alt+G) */}
+        <div className="relative">
+          <button
+            type="button"
+            onClick={() => toggleMenu('go')}
+            onMouseEnter={() => handleHoverSwitch('go')}
+            className={menuButtonClass('go')}
+            title="Go menu (Alt+G)"
+          >
+            Go
+          </button>
+
+          {openMenu === 'go' && (
+            <div
+              role="menu"
+              aria-label="Go menu"
+              className="absolute left-0 top-full mt-0.5 w-64 rounded-md border border-slate-200 dark:border-zinc-700 bg-white dark:bg-[#1f1f23] shadow-xl py-1 z-50"
+            >
+              {goMenuItems.map((item, idx) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  role="menuitem"
+                  disabled={item.disabled}
+                  onMouseEnter={() => {
+                    if (!item.disabled) setGoHighlightIndex(idx);
+                  }}
+                  onClick={() => {
+                    closeAllMenus();
+                    item.action();
+                  }}
+                  className={`${itemClass} ${
+                    !item.disabled && goHighlightIndex === idx
+                      ? 'bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300'
+                      : ''
+                  }`}
+                >
+                  <span className="flex items-center gap-2">
+                    {item.icon}
+                    <span>{item.label}</span>
+                  </span>
+                  {kbdBadge(shortcutFor(item.id))}
+                </button>
+              ))}
             </div>
           )}
         </div>

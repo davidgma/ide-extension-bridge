@@ -48,6 +48,9 @@ export interface EditorActionHandle {
   paste: () => Promise<'ok' | 'permission-denied' | 'no-editor'>;
   selectAll: () => boolean;
   invertSelection: () => boolean;
+  moveLineUp: () => boolean;
+  moveLineDown: () => boolean;
+  goToLine: () => boolean;
 }
 
 interface EditorAreaProps {
@@ -417,6 +420,42 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
         });
         editor.setSelections(nextSelections);
         editor.revealRangeInCenterIfOutsideViewport(nextSelections[0]);
+        return true;
+      },
+      moveLineUp: () => {
+        const ctx = getActiveEditor();
+        if (!ctx) return false;
+        ctx.editor.focus();
+        const action = ctx.editor.getAction?.('editor.action.moveLinesUpAction');
+        if (action) {
+          void action.run();
+        } else {
+          ctx.editor.trigger('monarch-ide', 'editor.action.moveLinesUpAction', null);
+        }
+        return true;
+      },
+      moveLineDown: () => {
+        const ctx = getActiveEditor();
+        if (!ctx) return false;
+        ctx.editor.focus();
+        const action = ctx.editor.getAction?.('editor.action.moveLinesDownAction');
+        if (action) {
+          void action.run();
+        } else {
+          ctx.editor.trigger('monarch-ide', 'editor.action.moveLinesDownAction', null);
+        }
+        return true;
+      },
+      goToLine: () => {
+        const ctx = getActiveEditor();
+        if (!ctx) return false;
+        ctx.editor.focus();
+        const action = ctx.editor.getAction?.('editor.action.gotoLine');
+        if (action) {
+          void action.run();
+        } else {
+          ctx.editor.trigger('monarch-ide', 'editor.action.gotoLine', null);
+        }
         return true;
       },
     };

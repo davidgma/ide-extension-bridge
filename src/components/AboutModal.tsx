@@ -1,6 +1,6 @@
 /**
  * Compact Help -> About Modal for Monarch IDE.
- * Displays application version (1.54), Clockie H2 Bridge Protocol v1.6 status summary,
+ * Displays application version (1.55), Clockie H2 Bridge Protocol v1.6 status summary,
  * and active session metadata, dismissible with Esc or OK.
  *
  * Official Documentation:
@@ -61,7 +61,7 @@ export const AboutModal: React.FC<AboutModalProps> = ({
                 Monarch IDE
               </h2>
               <div className="text-[11px] font-mono text-emerald-700 dark:text-emerald-400">
-                Version 1.54
+                Version 1.55
               </div>
             </div>
           </div>

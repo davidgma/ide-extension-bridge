@@ -35,6 +35,7 @@ import {
   isVideoFile,
   isPdfFile,
   isAudioFile,
+  isMarkdownFile,
   isKnownBinaryExtension,
   base64ToBlob,
 } from './utils/fileSystem';
@@ -62,7 +63,7 @@ import {
 } from './hooks/useExtensionBridge';
 import { useDynamicFavicon } from './hooks/useDynamicFavicon';
 import { useIdeSettings } from './hooks/useIdeSettings';
-import { MenuBar, EditorMenuAction } from './components/MenuBar';
+import { MenuBar, EditorMenuAction, TopMenuKey } from './components/MenuBar';
 import {
   Sidebar,
   SidebarFolderActionSignal,
@@ -145,6 +146,7 @@ export default function App() {
   const [moveConflict, setMoveConflict] = useState<SidebarMoveConflict | null>(null);
   const [closedTabsCount, setClosedTabsCount] = useState(0);
   const [isRecordingShortcut, setIsRecordingShortcut] = useState(false);
+  const [openTopMenu, setOpenTopMenu] = useState<TopMenuKey | null>(null);
   const [pendingChord, setPendingChord] = useState<{ prefix: string; nextKeys: string[] } | null>(
     null
   );
@@ -169,6 +171,7 @@ export default function App() {
   const pendingSaveThenCloseIdsRef = useRef<Set<string>>(new Set());
   const closedTabsStackRef = useRef<ClosedTabSnapshot[][]>([]);
   const editorActionsRef = useRef<EditorActionHandle | null>(null);
+  const openTopMenuRef = useRef<TopMenuKey | null>(null);
   const pendingChordRef = useRef<{ prefix: string; nextKeys: string[] } | null>(null);
   const chordTimerRef = useRef<number | null>(null);
 
@@ -179,6 +182,10 @@ export default function App() {
   useEffect(() => {
     openTabsRef.current = openTabs;
   }, [openTabs]);
+
+  useEffect(() => {
+    openTopMenuRef.current = openTopMenu;
+  }, [openTopMenu]);
 
   useEffect(() => {
     knownBridgeDrivesRef.current = settings.knownBridgeDrives;
@@ -1262,11 +1269,12 @@ export default function App() {
     [files]
   );
 
-  // True when the active tab is a loaded text/code document editable in Monaco
+  // True when the active tab is a loaded text/code document mounted in Monaco
   const hasActiveTextEditor = useMemo(() => {
     if (!activeFile) return false;
     if (activeTab?.kind && activeTab.kind !== 'file') return false;
     if (activeFile.isLoadingContent || activeFile.contentLoaded === false) return false;
+    if (isMarkdownFile(activeFile.name) && activeTab?.previewMode === 'preview') return false;
     if (
       activeFile.isBinary ||
       activeFile.contentType === 'binary' ||
@@ -1280,7 +1288,7 @@ export default function App() {
       return false;
     }
     return true;
-  }, [activeFile, activeTab?.kind]);
+  }, [activeFile, activeTab?.kind, activeTab?.previewMode]);
 
   // v1.6 Real-Time Observation: automatically observe the currently active cloud file
   // and cleanly unobserve when switching tabs, closing files, or disconnecting.
@@ -1766,6 +1774,44 @@ export default function App() {
     },
     [isReadOnly, notify]
   );
+
+  // Go menu: cycle between open tabs with wrap-around (Alt+Down / Alt+Up)
+  const handleSwitchTabByOffset = useCallback(
+    (offset: 1 | -1) => {
+      const tabs = openTabsRef.current;
+      if (tabs.length <= 1) return;
+      const currentIdx = tabs.findIndex(tab => tab.fileId === activeTabId);
+      const nextIdx =
+        currentIdx === -1 ? 0 : (currentIdx + offset + tabs.length) % tabs.length;
+      handleSelectTab(tabs[nextIdx].fileId);
+    },
+    [activeTabId, handleSelectTab]
+  );
+
+  const handleNextTab = useCallback(() => {
+    handleSwitchTabByOffset(1);
+  }, [handleSwitchTabByOffset]);
+
+  const handlePreviousTab = useCallback(() => {
+    handleSwitchTabByOffset(-1);
+  }, [handleSwitchTabByOffset]);
+
+  // Go menu: move current line(s) down/up in Monaco (Ctrl+Shift+Down / Ctrl+Shift+Up)
+  const handleMoveLineDown = useCallback(() => {
+    if (!hasActiveTextEditor || isReadOnly) return;
+    editorActionsRef.current?.moveLineDown();
+  }, [hasActiveTextEditor, isReadOnly]);
+
+  const handleMoveLineUp = useCallback(() => {
+    if (!hasActiveTextEditor || isReadOnly) return;
+    editorActionsRef.current?.moveLineUp();
+  }, [hasActiveTextEditor, isReadOnly]);
+
+  // Go menu: open Monaco Go to Line dialog (Alt+G G / Ctrl+G)
+  const handleGoToLine = useCallback(() => {
+    if (!hasActiveTextEditor) return;
+    editorActionsRef.current?.goToLine();
+  }, [hasActiveTextEditor]);
 
   // Immediately close the given tab IDs, recording a snapshot for File -> Undo close tab (Alt+T U)
   const executeCloseTabs = useCallback(
@@ -3240,6 +3286,21 @@ export default function App() {
         case 'view.commandPalette':
           openCommandPalette();
           break;
+        case 'go.nextTab':
+          handleNextTab();
+          break;
+        case 'go.previousTab':
+          handlePreviousTab();
+          break;
+        case 'go.moveLineDown':
+          handleMoveLineDown();
+          break;
+        case 'go.moveLineUp':
+          handleMoveLineUp();
+          break;
+        case 'go.goToLine':
+          handleGoToLine();
+          break;
         case 'bridge.status':
           handleOpenBridgeStatus();
           break;
@@ -3276,6 +3337,11 @@ export default function App() {
       handleOpenSystemShortcuts,
       handleOpenCustomShortcuts,
       openCommandPalette,
+      handleNextTab,
+      handlePreviousTab,
+      handleMoveLineDown,
+      handleMoveLineUp,
+      handleGoToLine,
       handleOpenBridgeStatus,
       handleOpenBridgeDebugger,
     ]
@@ -3302,12 +3368,38 @@ export default function App() {
         return;
       }
 
-      // If waiting for the second key of a two-step chord (e.g. Alt+T -> C), capture it cleanly
+      // While the Go menu is open (activated via Alt+G), support Escape, ArrowUp/Down/Enter navigation, and 'G' -> Go to line
+      if (openTopMenuRef.current === 'go') {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          clearPendingChord();
+          setOpenTopMenu(null);
+          return;
+        }
+
+        if (
+          !e.ctrlKey &&
+          !e.altKey &&
+          !e.metaKey &&
+          !e.shiftKey &&
+          (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Enter')
+        ) {
+          // Clear any active Alt+G chord status indicator silently and let MenuBar navigate/activate the Go menu
+          if (pendingChordRef.current?.prefix === 'Alt+G') {
+            clearPendingChord();
+          }
+          return;
+        }
+      }
+
+      // If waiting for the second key of a two-step chord (e.g. Alt+T -> C, Alt+G -> G), capture it cleanly
       if (pendingChordRef.current) {
         if (e.key === 'Escape') {
           e.preventDefault();
           e.stopPropagation();
           clearPendingChord();
+          if (openTopMenuRef.current === 'go') setOpenTopMenu(null);
           return;
         }
 
@@ -3326,12 +3418,38 @@ export default function App() {
           matchesChordSecondStep(secondStep, entry.steps[1], activePrefix)
         );
         clearPendingChord();
+        if (openTopMenuRef.current) {
+          setOpenTopMenu(null);
+        }
 
         if (matched) {
           executeShortcutCommand(matched.commandId);
+        } else if (activePrefix === 'Alt+G') {
+          const directSingle = shortcutDispatchTable.singleBindings.get(secondStep);
+          if (directSingle) {
+            executeShortcutCommand(directSingle.commandId);
+          } else {
+            notify(`Unknown shortcut chord: ${activePrefix} ${secondStep}`);
+          }
         } else {
           notify(`Unknown shortcut chord: ${activePrefix} ${secondStep}`);
         }
+        return;
+      }
+
+      // If the Go menu is still open after the 2s chord banner expired, pressing plain 'G' still runs Go to line
+      if (
+        openTopMenuRef.current === 'go' &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        !e.metaKey &&
+        !e.shiftKey &&
+        e.code === 'KeyG'
+      ) {
+        e.preventDefault();
+        e.stopPropagation();
+        setOpenTopMenu(null);
+        handleGoToLine();
         return;
       }
 
@@ -3340,11 +3458,17 @@ export default function App() {
         return;
       }
 
-      // Check two-key chord prefixes first (e.g. Alt+N, Alt+T, Alt+O, Alt+E, Alt+V, Alt+B, Alt+H)
+      // Check two-key chord prefixes first (e.g. Alt+N, Alt+T, Alt+O, Alt+E, Alt+V, Alt+G, Alt+B, Alt+H)
       const chordMatches = shortcutDispatchTable.chordPrefixes.get(step);
       if (chordMatches && chordMatches.length > 0) {
         e.preventDefault();
         e.stopPropagation();
+        // Alt+G activates the Go dropdown menu in addition to accepting the Alt+G G chord
+        if (step === 'Alt+G') {
+          setOpenTopMenu('go');
+        } else if (openTopMenuRef.current) {
+          setOpenTopMenu(null);
+        }
         const nextKeys = Array.from(new Set(chordMatches.map(m => m.steps[1])));
         const chordState = { prefix: step, nextKeys };
         pendingChordRef.current = chordState;
@@ -3358,18 +3482,30 @@ export default function App() {
         return;
       }
 
-      // Check single-step shortcuts (e.g. Alt+S, Alt+Shift+S, Alt+A, Ctrl+S, Ctrl+P, Ctrl+Shift+P, F1)
+      // Always allow Alt+G to toggle the Go menu even if the user remapped Go to line to another shortcut
+      if (step === 'Alt+G') {
+        e.preventDefault();
+        e.stopPropagation();
+        setOpenTopMenu(prev => (prev === 'go' ? null : 'go'));
+        return;
+      }
+
+      // Check single-step shortcuts (e.g. Alt+Down, Alt+Up, Ctrl+Shift+Down/Up, Alt+S, Ctrl+P, F1)
       const singleMatch = shortcutDispatchTable.singleBindings.get(step);
       if (singleMatch) {
         e.preventDefault();
         e.stopPropagation();
+        if (openTopMenuRef.current) {
+          setOpenTopMenu(null);
+        }
         executeShortcutCommand(singleMatch.commandId);
         return;
       }
 
-      // Escape closes active virtual utility tabs
+      // Escape closes active virtual utility tabs (only when no top-level menu is open)
       if (
         e.key === 'Escape' &&
+        !openTopMenuRef.current &&
         (activeTabId === BRIDGE_STATUS_TAB_ID ||
           activeTabId === BRIDGE_DEBUGGER_TAB_ID ||
           activeTabId === PREFERENCES_TAB_ID ||
@@ -3389,6 +3525,7 @@ export default function App() {
     shortcutDispatchTable,
     executeShortcutCommand,
     clearPendingChord,
+    handleGoToLine,
     activeTabId,
     handleCloseTab,
     notify,
@@ -3625,6 +3762,46 @@ export default function App() {
         action: () => triggerSidebarFolderAction('collapse'),
       },
       {
+        id: 'go.nextTab',
+        category: 'Go',
+        label: 'Next tab',
+        shortcut: sc('go.nextTab'),
+        disabled: openTabs.length <= 1,
+        action: handleNextTab,
+      },
+      {
+        id: 'go.previousTab',
+        category: 'Go',
+        label: 'Previous tab',
+        shortcut: sc('go.previousTab'),
+        disabled: openTabs.length <= 1,
+        action: handlePreviousTab,
+      },
+      {
+        id: 'go.moveLineDown',
+        category: 'Go',
+        label: 'Move line down',
+        shortcut: sc('go.moveLineDown'),
+        disabled: !hasActiveTextEditor || isReadOnly,
+        action: handleMoveLineDown,
+      },
+      {
+        id: 'go.moveLineUp',
+        category: 'Go',
+        label: 'Move line up',
+        shortcut: sc('go.moveLineUp'),
+        disabled: !hasActiveTextEditor || isReadOnly,
+        action: handleMoveLineUp,
+      },
+      {
+        id: 'go.goToLine',
+        category: 'Go',
+        label: 'Go to line',
+        shortcut: sc('go.goToLine'),
+        disabled: !hasActiveTextEditor,
+        action: handleGoToLine,
+      },
+      {
         id: 'bridge.status',
         category: 'Bridge',
         label: 'Open Extension Bridge Status',
@@ -3741,6 +3918,11 @@ export default function App() {
     handleOpenSystemShortcuts,
     handleOpenCustomShortcuts,
     triggerSidebarFolderAction,
+    handleNextTab,
+    handlePreviousTab,
+    handleMoveLineDown,
+    handleMoveLineUp,
+    handleGoToLine,
     handleOpenBridgeStatus,
     handleOpenBridgeDebugger,
     startBridge,
@@ -3772,6 +3954,8 @@ export default function App() {
         wordWrap={wordWrap}
         minimap={minimap}
         customShortcuts={settings.customShortcuts}
+        openMenu={openTopMenu}
+        onOpenMenuChange={setOpenTopMenu}
         onOpenCommandPalette={openCommandPalette}
         onNewTextFile={handleNewTextFile}
         onNewMarkdownFile={handleNewMarkdownFile}
@@ -3796,6 +3980,11 @@ export default function App() {
         onToggleMinimap={() => updateSettings({ minimap: !minimap })}
         onOpenSystemShortcuts={handleOpenSystemShortcuts}
         onOpenCustomShortcuts={handleOpenCustomShortcuts}
+        onNextTab={handleNextTab}
+        onPreviousTab={handlePreviousTab}
+        onMoveLineDown={handleMoveLineDown}
+        onMoveLineUp={handleMoveLineUp}
+        onGoToLine={handleGoToLine}
         onOpenBridgeStatus={handleOpenBridgeStatus}
         onOpenBridgeDebugger={handleOpenBridgeDebugger}
         onOpenBridgeDocs={() => setIsShortcutsOpen(true)}
