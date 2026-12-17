@@ -1,16 +1,17 @@
 /**
- * Clockie H2 + File Manager — External Web App Bridge Client (Protocol v1.6 / H2_CLOUD_BRIDGE).
+ * Encapsulated Clockie H2 + File Manager Bridge Transport Client (Protocol v1.6 / H2_CLOUD_BRIDGE).
+ *
  * Implements:
  * - Zero-URL session binding (per-tab window.sessionStorage, never URL or localStorage)
  * - Strict v1.6 startup (H2_CONNECT_REQ/RES with protocolVersion: "1.6", supportedVersions: ["1.6"])
- * - Prerender-safe activation, MV3 session persistence, and single-flight SESSION_EXPIRED recovery
- * - Depth-limited multi-drive & driveRoot switching + lazy folder listing
- * - Lightweight file metadata/revision stat (H2_STAT_FILE_REQ/RES)
- * - Text & Base64 binary transfers (readBinaryFile / saveBinaryFile) with 32 MB payload guard
+ * - Safe sessionStorage handoff: preserves previousSessionId across transient PRERENDERING/TIMEOUT retries
+ * - Post-destroy() guards preventing dangling timers or phantom window.postMessage dispatches
+ * - Single-flight SESSION_EXPIRED auto-recovery in direct mode
+ * - Depth-limited multi-drive & driveRoot switching, lazy folder listing, and file stat
+ * - Text & Base64 binary transfers (readBinaryFile / saveBinaryFile) with resilient Base64 decoding
  * - Optimistic concurrency clash protection via normalized revision / expectedRevision
  * - Real-time file & folder observation (H2_OBSERVE_FILE / H2_OBSERVE_FOLDER / H2_UNOBSERVE)
  *   with live push listeners (H2_FILE_CHANGED_EVENT / H2_FOLDER_CHANGED_EVENT)
- * - Dedicated folder ops, same-drive native moves, and clean disconnect.
  *
  * Official Documentation:
  * - Window.postMessage: https://developer.mozilla.org/en-US/docs/Web/API/Window/postMessage
@@ -37,23 +38,45 @@ export const H2_SESSION_STORAGE_KEY = 'h2_bridge_session_id' as const;
 export const H2_DEFAULT_MAX_PAYLOAD_BYTES = 33554432;
 
 /**
- * Converts a Uint8Array into a Base64 string in 32 KB chunks to avoid call-stack limits
- * on large binary payloads such as SQLite databases or media files.
+ * Converts a Uint8Array into a standard Base64 string in 32 KB chunks to avoid
+ * JavaScript call-stack overflow limits on large binary payloads (e.g. SQLite DBs or media).
  */
 export function uint8ToBase64(bytes: Uint8Array): string {
   let binary = '';
-  const chunk = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunk) {
-    binary += String.fromCharCode.apply(null, Array.from(bytes.subarray(i, i + chunk)));
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode.apply(null, Array.from(bytes.subarray(i, i + chunkSize)));
   }
   return window.btoa(binary);
 }
 
 /**
- * Decodes a Base64 string into a Uint8Array (e.g. for binary H2_READ_FILE_RES payloads).
+ * Resiliently decodes a Base64 string, URL-safe Base64 string, or data: URL payload
+ * into a Uint8Array. Strips optional data-URL prefixes and whitespace, converts URL-safe
+ * characters ('-'/'_'), and restores any missing '=' padding before calling window.atob.
  */
 export function base64ToUint8(b64: string): Uint8Array {
-  const bin = window.atob(b64 || '');
+  if (!b64) return new Uint8Array(0);
+
+  let payload = b64.trim();
+  if (payload.startsWith('data:')) {
+    const commaIdx = payload.indexOf(',');
+    if (commaIdx < 0) return new Uint8Array(0);
+    payload = payload.slice(commaIdx + 1);
+  }
+
+  let normalized = payload.replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/');
+  if (!normalized) return new Uint8Array(0);
+
+  const remainder = normalized.length % 4;
+  if (remainder === 1) {
+    throw new Error('Invalid Base64 string length.');
+  }
+  if (remainder > 0) {
+    normalized += '='.repeat(4 - remainder);
+  }
+
+  const bin = window.atob(normalized);
   const out = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) {
     out[i] = bin.charCodeAt(i);
@@ -136,6 +159,15 @@ export interface H2FileMetadata {
   modifiedMs?: number;
 }
 
+/** Per-drive payload bucket returned inside multi-drive tree or folder listings */
+export interface H2DriveTreeBucket {
+  connected?: boolean;
+  visible?: boolean;
+  folders?: H2FolderMetadata[];
+  files?: H2FileMetadata[];
+  [key: string]: unknown;
+}
+
 export interface H2WorkspaceTree extends H2BaseEnvelope {
   type: 'H2_WORKSPACE_TREE' | 'H2_LIST_FOLDER_RES';
   sessionId: string;
@@ -158,8 +190,8 @@ export interface H2WorkspaceTree extends H2BaseEnvelope {
   };
   folders?: H2FolderMetadata[];
   files?: H2FileMetadata[];
-  tree?: any;
-  drives?: Record<string, any>;
+  tree?: unknown;
+  drives?: Record<string, H2DriveTreeBucket>;
   error: string | null;
 }
 
@@ -432,14 +464,18 @@ export interface H2BridgeErrorDetails {
   fileId?: string;
 }
 
+/**
+ * Structured error thrown when Clockie H2 rejects a bridge request or when transport
+ * preconditions fail (e.g. TIMEOUT, DESTROYED, CONFLICT, PAYLOAD_TOO_LARGE).
+ */
 export class H2BridgeError extends Error {
-  public reasonCode: string | null;
-  public currentRevision?: string;
-  public exists?: boolean;
-  public modifiedMs?: number;
-  public sizeBytes?: number;
-  public maxPayloadBytes?: number;
-  public fileId?: string;
+  public readonly reasonCode: string | null;
+  public readonly currentRevision?: string;
+  public readonly exists?: boolean;
+  public readonly modifiedMs?: number;
+  public readonly sizeBytes?: number;
+  public readonly maxPayloadBytes?: number;
+  public readonly fileId?: string;
 
   constructor(
     message: string,
@@ -460,8 +496,8 @@ export class H2BridgeError extends Error {
 
 export interface H2BridgeLoggerHooks {
   onReady?: (msg: H2BridgeReadyMsg) => void;
-  onOutgoing?: (type: string, envelope: H2BaseEnvelope & Record<string, any>) => void;
-  onIncoming?: (type: string, envelope: any, roundtripMs?: number) => void;
+  onOutgoing?: (type: string, envelope: H2BaseEnvelope & Record<string, unknown>) => void;
+  onIncoming?: (type: string, envelope: Record<string, unknown>, roundtripMs?: number) => void;
   onTimeout?: (type: string, requestId: string, errorMessage: string) => void;
   /** Invoked after an automatic one-shot silent H2_CONNECT_REQ recovers an expired sessionId */
   onSessionRecovered?: (res: H2ConnectRes, expiredSessionId: string | null) => void;
@@ -486,134 +522,203 @@ export function isSessionExpiredError(err: unknown): boolean {
   );
 }
 
+interface PendingRequestEntry {
+  type: string;
+  startedAt: number;
+  resolve: (data: unknown) => void;
+  reject: (err: Error) => void;
+}
+
+/** Transient connect failures where sessionStorage should keep previousSessionId for the retry */
+const TRANSIENT_CONNECT_REASONS = new Set(['PRERENDERING', 'TIMEOUT', 'DESTROYED']);
+
 /**
- * Spec-compliant H2 Bridge Client for Protocol v1.6 (H2_CLOUD_BRIDGE).
+ * Encapsulated H2 Bridge Client for Protocol v1.6 (H2_CLOUD_BRIDGE).
  * Strictly binds session state to per-tab window.sessionStorage (never URL or localStorage).
  */
 export class H2BridgeClient {
   public readonly storageKey: string;
-  public sessionId: string | null = null;
-  public sessionInfo: H2ConnectRes | null = null;
+  private _sessionId: string | null = null;
+  private _sessionInfo: H2ConnectRes | null = null;
+  private _destroyed = false;
   private _clientName = 'FreshFood Rocks - Monarch IDE';
   /** Deduplicates concurrent session recoveries if multiple parallel requests fail at once */
   private _recoveryPromise: Promise<H2ConnectRes> | null = null;
-  private pending = new Map<
-    string,
-    {
-      type: string;
-      startedAt: number;
-      resolve: (data: any) => void;
-      reject: (err: Error) => void;
-    }
-  >();
-  private _fileListeners = new Set<(event: H2FileChangedEvent) => void>();
-  private _folderListeners = new Set<(event: H2FolderChangedEvent) => void>();
-  private hooks: H2BridgeLoggerHooks;
-  private _onMsg: (event: MessageEvent) => void;
+  private readonly pending = new Map<string, PendingRequestEntry>();
+  private readonly fileListeners = new Set<(event: H2FileChangedEvent) => void>();
+  private readonly folderListeners = new Set<(event: H2FolderChangedEvent) => void>();
+  private readonly hooks: H2BridgeLoggerHooks;
+  private readonly onMessageBound: (event: MessageEvent) => void;
 
   constructor(hooks: H2BridgeLoggerHooks = {}, storageKey = H2_SESSION_STORAGE_KEY) {
     this.storageKey = storageKey;
     this.hooks = hooks;
+    this.onMessageBound = (event: MessageEvent) => this.handleWindowMessage(event);
+    window.addEventListener('message', this.onMessageBound);
+  }
 
-    this._onMsg = (event: MessageEvent) => {
-      if (event.source !== window) return;
-      const d = event.data;
-      if (!d || typeof d !== 'object') return;
-      if (d.protocol !== H2_PROTOCOL || d.__h2FromExtension !== true) return;
+  /** Read-only view of the active bridge sessionId (null until H2_CONNECT_RES succeeds) */
+  public get sessionId(): string | null {
+    return this._sessionId;
+  }
 
-      if (d.type === 'H2_BRIDGE_READY') {
-        this.hooks.onIncoming?.('H2_BRIDGE_READY', d);
-        this.hooks.onReady?.(d as H2BridgeReadyMsg);
-        return;
-      }
+  /** Read-only view of the latest H2_CONNECT_RES handshake payload */
+  public get sessionInfo(): H2ConnectRes | null {
+    return this._sessionInfo;
+  }
 
-      // Unsolicited v1.6 push events (no requestId)
-      if (d.type === 'H2_FILE_CHANGED_EVENT') {
-        if (this.sessionId && d.sessionId && d.sessionId !== this.sessionId) return;
-        this.hooks.onIncoming?.('H2_FILE_CHANGED_EVENT', d);
-        this._fileListeners.forEach(fn => {
-          try {
-            fn(d as H2FileChangedEvent);
-          } catch {
-            // Isolate listener errors
-          }
-        });
-        return;
-      }
-
-      if (d.type === 'H2_FOLDER_CHANGED_EVENT') {
-        if (this.sessionId && d.sessionId && d.sessionId !== this.sessionId) return;
-        this.hooks.onIncoming?.('H2_FOLDER_CHANGED_EVENT', d);
-        this._folderListeners.forEach(fn => {
-          try {
-            fn(d as H2FolderChangedEvent);
-          } catch {
-            // Isolate listener errors
-          }
-        });
-        return;
-      }
-
-      const entry = d.requestId ? this.pending.get(d.requestId) : undefined;
-      const roundtripMs = entry ? Math.round(performance.now() - entry.startedAt) : undefined;
-
-      if (entry && d.requestId) {
-        if (this.sessionId && d.sessionId && d.sessionId !== this.sessionId) return;
-        this.pending.delete(d.requestId);
-        this.hooks.onIncoming?.(d.type, d, roundtripMs);
-
-        if (d.success) {
-          if (d.sessionId) {
-            this.sessionId = d.sessionId;
-            try {
-              window.sessionStorage.setItem(this.storageKey, d.sessionId);
-            } catch {
-              // Ignore storage quota / sandboxed errors
-            }
-          }
-          entry.resolve(d);
-        } else {
-          entry.reject(
-            new H2BridgeError(d.error || `${d.type} failed`, d.reasonCode || null, {
-              currentRevision: d.currentRevision,
-              exists: d.exists,
-              modifiedMs: d.modifiedMs,
-              sizeBytes: d.sizeBytes,
-              maxPayloadBytes: d.maxPayloadBytes,
-              fileId: d.fileId,
-            })
-          );
-        }
-      } else {
-        if (this.sessionId && d.sessionId && d.sessionId !== this.sessionId) return;
-        this.hooks.onIncoming?.(d.type || 'H2_UNKNOWN', d);
-      }
-    };
-
-    window.addEventListener('message', this._onMsg);
+  /** True after destroy() has detached listeners and cancelled all pending requests */
+  public get isDestroyed(): boolean {
+    return this._destroyed;
   }
 
   /** Subscribe to live H2_FILE_CHANGED_EVENT push notifications; returns unsubscribe function */
   public onFileChanged(handler: (event: H2FileChangedEvent) => void): () => void {
-    this._fileListeners.add(handler);
+    this.fileListeners.add(handler);
     return () => {
-      this._fileListeners.delete(handler);
+      this.fileListeners.delete(handler);
     };
   }
 
   /** Subscribe to live H2_FOLDER_CHANGED_EVENT push notifications; returns unsubscribe function */
   public onFolderChanged(handler: (event: H2FolderChangedEvent) => void): () => void {
-    this._folderListeners.add(handler);
+    this.folderListeners.add(handler);
     return () => {
-      this._folderListeners.delete(handler);
+      this.folderListeners.delete(handler);
     };
   }
 
-  public _post(type: string, payload: Record<string, any> = {}, explicitReqId?: string): string {
+  /** Safely reads the per-tab sessionStorage key without throwing in sandboxed iframes */
+  private readStoredSessionId(): string | null {
+    try {
+      return window.sessionStorage.getItem(this.storageKey);
+    } catch {
+      return null;
+    }
+  }
+
+  /** Safely writes the per-tab sessionStorage key */
+  private writeStoredSessionId(sessionId: string): void {
+    try {
+      window.sessionStorage.setItem(this.storageKey, sessionId);
+    } catch {
+      // Ignore storage quota / sandboxed errors
+    }
+  }
+
+  /** Safely removes the per-tab sessionStorage key */
+  private clearStoredSessionId(): void {
+    try {
+      window.sessionStorage.removeItem(this.storageKey);
+    } catch {
+      // Ignore storage errors
+    }
+  }
+
+  /** Central incoming window.postMessage dispatcher for H2_CLOUD_BRIDGE frames */
+  private handleWindowMessage(event: MessageEvent): void {
+    if (this._destroyed || event.source !== window) return;
+    const d = event.data as Record<string, unknown> | null;
+    if (!d || typeof d !== 'object') return;
+    if (d.protocol !== H2_PROTOCOL || d.__h2FromExtension !== true) return;
+
+    const msgType = typeof d.type === 'string' ? d.type : '';
+
+    if (msgType === 'H2_BRIDGE_READY') {
+      this.hooks.onIncoming?.('H2_BRIDGE_READY', d);
+      this.hooks.onReady?.(d as unknown as H2BridgeReadyMsg);
+      return;
+    }
+
+    const msgSessionId = typeof d.sessionId === 'string' ? d.sessionId : undefined;
+
+    // Unsolicited v1.6 push events (no requestId)
+    if (msgType === 'H2_FILE_CHANGED_EVENT') {
+      if (this._sessionId && msgSessionId && msgSessionId !== this._sessionId) return;
+      this.hooks.onIncoming?.('H2_FILE_CHANGED_EVENT', d);
+      this.fileListeners.forEach(fn => {
+        try {
+          fn(d as unknown as H2FileChangedEvent);
+        } catch {
+          // Isolate listener errors
+        }
+      });
+      return;
+    }
+
+    if (msgType === 'H2_FOLDER_CHANGED_EVENT') {
+      if (this._sessionId && msgSessionId && msgSessionId !== this._sessionId) return;
+      this.hooks.onIncoming?.('H2_FOLDER_CHANGED_EVENT', d);
+      this.folderListeners.forEach(fn => {
+        try {
+          fn(d as unknown as H2FolderChangedEvent);
+        } catch {
+          // Isolate listener errors
+        }
+      });
+      return;
+    }
+
+    const requestId = typeof d.requestId === 'string' ? d.requestId : undefined;
+    const entry = requestId ? this.pending.get(requestId) : undefined;
+    const roundtripMs = entry ? Math.round(performance.now() - entry.startedAt) : undefined;
+
+    if (entry && requestId) {
+      // Exempt H2_CONNECT_RES from the session-mismatch check because it establishes/replaces sessionId
+      const isConnectResponse = msgType === 'H2_CONNECT_RES';
+      if (!isConnectResponse && this._sessionId && msgSessionId && msgSessionId !== this._sessionId) {
+        return;
+      }
+
+      this.pending.delete(requestId);
+      this.hooks.onIncoming?.(msgType, d, roundtripMs);
+
+      if (d.success === true) {
+        if (msgSessionId) {
+          this._sessionId = msgSessionId;
+          this.writeStoredSessionId(msgSessionId);
+        }
+        entry.resolve(d);
+      } else {
+        entry.reject(
+          new H2BridgeError(
+            typeof d.error === 'string' && d.error ? d.error : `${msgType} failed`,
+            typeof d.reasonCode === 'string' ? d.reasonCode : null,
+            {
+              currentRevision:
+                typeof d.currentRevision === 'string' ? d.currentRevision : undefined,
+              exists: typeof d.exists === 'boolean' ? d.exists : undefined,
+              modifiedMs: typeof d.modifiedMs === 'number' ? d.modifiedMs : undefined,
+              sizeBytes: typeof d.sizeBytes === 'number' ? d.sizeBytes : undefined,
+              maxPayloadBytes:
+                typeof d.maxPayloadBytes === 'number' ? d.maxPayloadBytes : undefined,
+              fileId: typeof d.fileId === 'string' ? d.fileId : undefined,
+            }
+          )
+        );
+      }
+      return;
+    }
+
+    if (this._sessionId && msgSessionId && msgSessionId !== this._sessionId) return;
+    this.hooks.onIncoming?.(msgType || 'H2_UNKNOWN', d);
+  }
+
+  /**
+   * Low-level postMessage sender. Private to enforce request/response correlation and
+   * post-destroy() safety.
+   */
+  private postMessage(
+    type: string,
+    payload: Record<string, unknown> = {},
+    explicitReqId?: string
+  ): string {
+    if (this._destroyed) return '';
+
     const requestId =
       explicitReqId || `${type}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
 
-    const envelope: H2BaseEnvelope & Record<string, any> = {
+    const envelope: H2BaseEnvelope & Record<string, unknown> = {
       protocol: H2_PROTOCOL,
       protocolVersion: H2_PROTOCOL_VERSION,
       requestId,
@@ -622,8 +727,8 @@ export class H2BridgeClient {
     };
 
     // Omit sessionId on H2_CONNECT_REQ per v1.6 spec; include on all subsequent requests
-    if (this.sessionId && type !== 'H2_CONNECT_REQ') {
-      envelope.sessionId = this.sessionId;
+    if (this._sessionId && type !== 'H2_CONNECT_REQ') {
+      envelope.sessionId = this._sessionId;
     }
 
     this.hooks.onOutgoing?.(type, envelope);
@@ -638,14 +743,22 @@ export class H2BridgeClient {
   }
 
   /** Sends a single postMessage request without automatic session retry */
-  private _sendRequest<T = any>(
+  private sendRequest<T>(
     type: string,
-    payload: Record<string, any> = {},
+    payload: Record<string, unknown> = {},
     timeoutMs = 60000
   ): Promise<T> {
-    return new Promise((resolve, reject) => {
+    if (this._destroyed) {
+      return Promise.reject(new H2BridgeError('H2BridgeClient has been destroyed.', 'DESTROYED'));
+    }
+
+    return new Promise<T>((resolve, reject) => {
       const startedAt = performance.now();
-      const requestId = this._post(type, payload);
+      const requestId = this.postMessage(type, payload);
+      if (!requestId) {
+        reject(new H2BridgeError('H2BridgeClient has been destroyed.', 'DESTROYED'));
+        return;
+      }
 
       const timer = window.setTimeout(() => {
         if (this.pending.has(requestId)) {
@@ -659,9 +772,9 @@ export class H2BridgeClient {
       this.pending.set(requestId, {
         type,
         startedAt,
-        resolve: (d: T) => {
+        resolve: (d: unknown) => {
           window.clearTimeout(timer);
-          resolve(d);
+          resolve(d as T);
         },
         reject: (e: Error) => {
           window.clearTimeout(timer);
@@ -672,24 +785,20 @@ export class H2BridgeClient {
   }
 
   /**
-   * Single-flight reconnect helper (v1.6): clears any stale sessionId from memory & sessionStorage
+   * Single-flight reconnect helper (v1.6): clears the expired sessionId from memory & sessionStorage
    * and mints a fresh session via H2_CONNECT_REQ. Concurrent callers share one in-flight promise.
    */
   public reconnect(): Promise<H2ConnectRes> {
+    if (this._destroyed) {
+      return Promise.reject(new H2BridgeError('H2BridgeClient has been destroyed.', 'DESTROYED'));
+    }
     if (this._recoveryPromise) {
       return this._recoveryPromise;
     }
 
-    let expiredSessionId = this.sessionId;
-    try {
-      if (!expiredSessionId) {
-        expiredSessionId = window.sessionStorage.getItem(this.storageKey);
-      }
-      window.sessionStorage.removeItem(this.storageKey);
-    } catch {
-      // Ignore storage errors
-    }
-    this.sessionId = null;
+    const expiredSessionId = this._sessionId || this.readStoredSessionId();
+    this.clearStoredSessionId();
+    this._sessionId = null;
 
     const recovery = this.connect(this._clientName, {
       previousSessionIdOverride: expiredSessionId || undefined,
@@ -718,15 +827,23 @@ export class H2BridgeClient {
    * Sends a request and automatically performs a single-flight reconnect + one-shot retry
    * when Clockie H2 returns reasonCode: "SESSION_EXPIRED" in direct mode (v1.6).
    */
-  public async request<T = any>(
+  public async request<T>(
     type: string,
-    payload: Record<string, any> = {},
+    payload: Record<string, unknown> = {},
     timeoutMs = 60000
   ): Promise<T> {
+    if (this._destroyed) {
+      throw new H2BridgeError('H2BridgeClient has been destroyed.', 'DESTROYED');
+    }
+
     try {
-      return await this._sendRequest<T>(type, payload, timeoutMs);
+      return await this.sendRequest<T>(type, payload, timeoutMs);
     } catch (err) {
-      const isDirectSession = !this.sessionInfo || this.sessionInfo.sessionMode === 'direct';
+      if (this._destroyed) {
+        throw err;
+      }
+
+      const isDirectSession = !this._sessionInfo || this._sessionInfo.sessionMode === 'direct';
       const canAutoRecover =
         type !== 'H2_CONNECT_REQ' &&
         type !== 'H2_DISCONNECT_REQ' &&
@@ -739,37 +856,47 @@ export class H2BridgeClient {
 
       // Re-establish a fresh direct session once and transparently retry the original request
       await this.reconnect();
-      return await this._sendRequest<T>(type, payload, timeoutMs);
+      return await this.sendRequest<T>(type, payload, timeoutMs);
     }
   }
 
-  /** Type 1a/1b: Unified v1.6 connection request (clean URL, per-tab sessionStorage) */
+  /**
+   * Type 1a/1b: Unified v1.6 connection request (clean URL, per-tab sessionStorage).
+   * Preserves previousSessionId in sessionStorage if connect fails transiently (e.g. PRERENDERING/TIMEOUT),
+   * and replaces or clears it only once the handshake settles.
+   */
   public async connect(
     clientName = 'FreshFood Rocks - Monarch IDE',
     options: { previousSessionIdOverride?: string } = {}
   ): Promise<H2ConnectRes> {
     this._clientName = clientName;
-    let previousSessionId: string | null = options.previousSessionIdOverride ?? null;
-    try {
-      if (!previousSessionId) {
-        previousSessionId = window.sessionStorage.getItem(this.storageKey);
-      }
-      window.sessionStorage.removeItem(this.storageKey);
-    } catch {
-      previousSessionId = options.previousSessionIdOverride ?? null;
-    }
+    const previousSessionId = options.previousSessionIdOverride ?? this.readStoredSessionId();
 
-    const res = await this._sendRequest<H2ConnectRes>(
-      'H2_CONNECT_REQ',
-      {
-        clientName,
-        previousSessionId: previousSessionId || undefined,
-        supportedVersions: [H2_PROTOCOL_VERSION],
-      },
-      15000
-    );
-    this.sessionInfo = res;
-    return res;
+    try {
+      const res = await this.sendRequest<H2ConnectRes>(
+        'H2_CONNECT_REQ',
+        {
+          clientName,
+          previousSessionId: previousSessionId || undefined,
+          supportedVersions: [H2_PROTOCOL_VERSION],
+        },
+        15000
+      );
+      this._sessionInfo = res;
+      if (res.success && res.sessionId) {
+        this._sessionId = res.sessionId;
+        this.writeStoredSessionId(res.sessionId);
+      } else if (!res.reasonCode || !TRANSIENT_CONNECT_REASONS.has(res.reasonCode)) {
+        this.clearStoredSessionId();
+      }
+      return res;
+    } catch (err) {
+      const reason = err instanceof H2BridgeError ? err.reasonCode : null;
+      if (!reason || !TRANSIENT_CONNECT_REASONS.has(reason)) {
+        this.clearStoredSessionId();
+      }
+      throw err;
+    }
   }
 
   /** Type 2a: Request workspace tree (depth-limited, optional driveRoot / provider switch) */
@@ -786,7 +913,7 @@ export class H2BridgeClient {
     baseFolderId?: string;
     maxDepth?: number;
   } = {}): Promise<H2WorkspaceTree> {
-    const payload: Record<string, any> = { driveRoot };
+    const payload: Record<string, unknown> = { driveRoot };
     if (provider !== undefined) payload.provider = provider;
     if (basePath !== undefined) payload.basePath = basePath;
     if (baseFolderId !== undefined && baseFolderId !== '') payload.baseFolderId = baseFolderId;
@@ -813,7 +940,7 @@ export class H2BridgeClient {
     baseFolderId?: string;
     maxDepth?: number;
   } = {}): Promise<H2WorkspaceTree> {
-    const payload: Record<string, any> = { driveRoot, maxDepth };
+    const payload: Record<string, unknown> = { driveRoot, maxDepth };
     if (provider !== undefined) payload.provider = provider;
     if (basePath !== undefined) payload.basePath = basePath;
     if (baseFolderId !== undefined && baseFolderId !== '') payload.baseFolderId = baseFolderId;
@@ -832,7 +959,7 @@ export class H2BridgeClient {
     relativePath: string;
     fileId?: string;
   }): Promise<H2StatFileRes> {
-    const payload: Record<string, any> = { driveRoot, relativePath };
+    const payload: Record<string, unknown> = { driveRoot, relativePath };
     if (provider && provider !== 'all') payload.provider = provider;
     if (fileId !== undefined && fileId !== '') payload.fileId = fileId;
     return this.request<H2StatFileRes>('H2_STAT_FILE_REQ', payload);
@@ -846,7 +973,7 @@ export class H2BridgeClient {
     provider?: CloudProvider,
     driveRoot = false
   ): Promise<H2ReadFileRes> {
-    const payload: Record<string, any> = { relativePath, driveRoot };
+    const payload: Record<string, unknown> = { relativePath, driveRoot };
     if (provider && provider !== 'all') payload.provider = provider;
     if (fileId !== undefined && fileId !== '') payload.fileId = fileId;
     if (encoding) payload.encoding = encoding;
@@ -890,6 +1017,26 @@ export class H2BridgeClient {
   }
 
   /**
+   * Type 4 Resilient Concurrent Batch: Fetches multiple files in parallel using Promise.allSettled
+   * so one failed file (e.g. PAYLOAD_TOO_LARGE) never aborts the rest of the batch.
+   */
+  public readFilesSettled(
+    items: Array<{
+      relativePath: string;
+      fileId?: string;
+      encoding?: 'utf-8' | 'base64';
+      provider?: CloudProvider;
+      driveRoot?: boolean;
+    }>
+  ): Promise<PromiseSettledResult<H2ReadFileRes>[]> {
+    return Promise.allSettled(
+      items.map(it =>
+        this.readFile(it.relativePath, it.fileId, it.encoding, it.provider, Boolean(it.driveRoot))
+      )
+    );
+  }
+
+  /**
    * Type 5: Save file edits or create new files/subdirectories.
    * Supports v1.6 optimistic concurrency via expectedRevision (or "NONE" for create-only).
    */
@@ -914,7 +1061,7 @@ export class H2BridgeClient {
     content: string;
     expectedRevision?: string;
   }): Promise<H2SaveFileRes> {
-    const payload: Record<string, any> = {
+    const payload: Record<string, unknown> = {
       driveRoot,
       relativePath,
       mimeType,
@@ -975,7 +1122,7 @@ export class H2BridgeClient {
     fileId?: string;
     permanent?: boolean;
   }): Promise<H2DeleteFileRes> {
-    const payload: Record<string, any> = {
+    const payload: Record<string, unknown> = {
       driveRoot,
       relativePath,
       permanent,
@@ -1001,7 +1148,7 @@ export class H2BridgeClient {
     parentFolderId?: string;
     folderName?: string;
   }): Promise<H2CreateFolderRes> {
-    const payload: Record<string, any> = { driveRoot };
+    const payload: Record<string, unknown> = { driveRoot };
     if (provider && provider !== 'all') payload.provider = provider;
     if (relativePath !== undefined && relativePath !== '') payload.relativePath = relativePath;
     if (parentRelativePath !== undefined) payload.parentRelativePath = parentRelativePath;
@@ -1024,7 +1171,7 @@ export class H2BridgeClient {
     folderId?: string;
     permanent?: boolean;
   }): Promise<H2DeleteFolderRes> {
-    const payload: Record<string, any> = {
+    const payload: Record<string, unknown> = {
       driveRoot,
       relativePath,
       permanent,
@@ -1080,7 +1227,7 @@ export class H2BridgeClient {
     newName?: string;
     overwrite?: boolean;
   }): Promise<H2MoveFileRes> {
-    const payload: Record<string, any> = {
+    const payload: Record<string, unknown> = {
       driveRoot,
       relativePath,
       overwrite,
@@ -1116,7 +1263,7 @@ export class H2BridgeClient {
     newName?: string;
     overwrite?: boolean;
   }): Promise<H2MoveFolderRes> {
-    const payload: Record<string, any> = {
+    const payload: Record<string, unknown> = {
       driveRoot,
       relativePath,
       overwrite,
@@ -1146,7 +1293,7 @@ export class H2BridgeClient {
     pollIntervalMs?: number;
     debounceMs?: number;
   }): Promise<H2ObserveFileRes> {
-    const payload: Record<string, any> = { driveRoot, relativePath };
+    const payload: Record<string, unknown> = { driveRoot, relativePath };
     if (provider && provider !== 'all') payload.provider = provider;
     if (fileId !== undefined && fileId !== '') payload.fileId = fileId;
     if (pollIntervalMs !== undefined) payload.pollIntervalMs = pollIntervalMs;
@@ -1172,7 +1319,7 @@ export class H2BridgeClient {
     pollIntervalMs?: number;
     debounceMs?: number;
   }): Promise<H2ObserveFolderRes> {
-    const payload: Record<string, any> = { driveRoot, relativePath, recursive };
+    const payload: Record<string, unknown> = { driveRoot, relativePath, recursive };
     if (provider && provider !== 'all') payload.provider = provider;
     if (folderId !== undefined && folderId !== '') payload.folderId = folderId;
     if (pollIntervalMs !== undefined) payload.pollIntervalMs = pollIntervalMs;
@@ -1184,35 +1331,34 @@ export class H2BridgeClient {
   public unobserve(
     observationIdOrOptions: string | { observationId?: string; all?: boolean } = { all: true }
   ): Promise<H2UnobserveRes> {
-    const payload =
+    const payload: Record<string, unknown> =
       typeof observationIdOrOptions === 'string'
         ? { observationId: observationIdOrOptions }
-        : observationIdOrOptions || { all: true };
+        : { ...(observationIdOrOptions || { all: true }) };
     return this.request<H2UnobserveRes>('H2_UNOBSERVE_REQ', payload, 15000);
   }
 
   /** Type 16a/16b: Gracefully terminate the active bridge session & clear sessionStorage */
   public async disconnect(): Promise<void> {
-    try {
-      window.sessionStorage.removeItem(this.storageKey);
-    } catch {
-      // Ignore storage errors
-    }
-    if (this.sessionId) {
+    this.clearStoredSessionId();
+    if (this._sessionId && !this._destroyed) {
       await this.request<H2DisconnectRes>('H2_DISCONNECT_REQ', {}, 5000).catch(() => {});
-      this.sessionId = null;
+      this._sessionId = null;
     }
     this.destroy();
   }
 
+  /** Detaches the window message listener and rejects all in-flight requests cleanly */
   public destroy(): void {
+    if (this._destroyed) return;
+    this._destroyed = true;
     this._recoveryPromise = null;
-    this._fileListeners.clear();
-    this._folderListeners.clear();
+    this.fileListeners.clear();
+    this.folderListeners.clear();
     this.pending.forEach(entry => {
       entry.reject(new H2BridgeError('H2BridgeClient destroyed', 'DESTROYED'));
     });
     this.pending.clear();
-    window.removeEventListener('message', this._onMsg);
+    window.removeEventListener('message', this.onMessageBound);
   }
 }

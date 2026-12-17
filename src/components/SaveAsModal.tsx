@@ -1,11 +1,11 @@
 /**
  * Save / Save As Cloud Destination Modal.
- * Supports:
- * - Saving untitled scratchpad files (File -> New) to any connected cloud drive and folder.
- * - Saving existing workspace files to a new filename, folder, or different cloud drive (File -> Save As...).
- * - Quick selection of folders already loaded in the Explorer side panel as well as lazy browsing
- *   across all connected drives (H2_LIST_FOLDER_REQ) and inline folder creation (H2_CREATE_FOLDER_REQ).
- * - Overwrite confirmation if a file already exists at the destination path.
+ *
+ * Powered by `useCloudDriveBrowser` and `fileSystemService` to support:
+ * - Saving untitled scratchpad files (`File -> New`) or existing workspace files (`File -> Save As...`)
+ *   to any connected cloud drive and folder with stale-request-safe lazy browsing.
+ * - Quick selection of folders already loaded in the Explorer side panel and inline subfolder creation.
+ * - Path traversal normalization and overwrite confirmation when a destination file already exists.
  * - Local "Download to Computer" fallback when disconnected or read-only.
  *
  * Official Documentation:
@@ -14,7 +14,7 @@
  * - Monaco Editor Languages: https://microsoft.github.io/monaco-editor/
  */
 
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   X,
   Save,
@@ -32,15 +32,10 @@ import {
   Code2,
 } from 'lucide-react';
 import { CloudFile, CloudProvider, SelectedExplorerFolder } from '../types/ide';
-import { getMonacoLanguage } from '../utils/fileSystem';
-import { DriveEntriesResult } from './CloudFolderPickerModal';
-import { H2BridgeError, H2CreateFolderRes, H2FolderMetadata } from '../utils/h2BridgeClient';
-
-interface BreadcrumbSegment {
-  label: string;
-  path: string;
-  folderId?: string;
-}
+import { fileSystemService } from '../services/FileSystemService';
+import { H2BridgeError, H2CreateFolderRes, H2FolderMetadata } from '../services/H2BridgeClient';
+import { DriveEntriesResult } from '../core/CloudDriveBrowserController';
+import { useCloudDriveBrowser } from '../hooks/useCloudDriveBrowser';
 
 export interface SaveAsConfirmParams {
   sourceFile: CloudFile;
@@ -98,45 +93,26 @@ export const SaveAsModal: React.FC<SaveAsModalProps> = ({
   onDownloadLocalFallback,
   onClose,
 }) => {
-  const driveOptions = useMemo(() => {
-    const merged = Array.from(
-      new Set([
-        ...availableDrives.filter(d => d && d !== 'all'),
-        ...(defaultDrive && defaultDrive !== 'all' ? [defaultDrive] : []),
-      ])
-    );
-    return merged.length > 0 ? merged : ['pcloud'];
-  }, [availableDrives, defaultDrive]);
+  const browser = useCloudDriveBrowser({
+    availableDrives,
+    defaultDrive,
+    isBridgeConnected,
+    workspaceFiles: files,
+    listDriveEntries,
+  });
 
-  const [provider, setProvider] = useState<CloudProvider>(driveOptions[0]);
-  const [folderPath, setFolderPath] = useState<string>('');
-  const [currentFolderId, setCurrentFolderId] = useState<string | undefined>(undefined);
   const [filename, setFilename] = useState<string>('');
-  const [breadcrumbs, setBreadcrumbs] = useState<BreadcrumbSegment[]>([]);
-  const [browserFolders, setBrowserFolders] = useState<H2FolderMetadata[]>([]);
-  const [browserFiles, setBrowserFiles] = useState<string[]>([]);
-  const [isLoadingFolder, setIsLoadingFolder] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [showNewFolderInput, setShowNewFolderInput] = useState(false);
   const [newFolderName, setNewFolderName] = useState('');
   const [isCreatingFolder, setIsCreatingFolder] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
   const [overwritePending, setOverwritePending] = useState<{
     relativePath: string;
     existingFileId?: string;
     isSameAsSource: boolean;
   } | null>(null);
 
-  const buildBreadcrumbsFromPath = useCallback((pathStr: string): BreadcrumbSegment[] => {
-    const clean = pathStr.replace(/^\/+|\/+$/g, '');
-    if (!clean) return [];
-    const parts = clean.split('/').filter(Boolean);
-    return parts.map((segment, index) => ({
-      label: segment,
-      path: parts.slice(0, index + 1).join('/'),
-    }));
-  }, []);
+  const initializedTargetKeyRef = useRef<string | null>(null);
 
   // Currently loaded folders from the Explorer side panel for the active drive
   const explorerFoldersForDrive = useMemo(() => {
@@ -145,124 +121,19 @@ export const SaveAsModal: React.FC<SaveAsModalProps> = ({
       if (
         item.isDirectory &&
         !item.isUntitled &&
-        (!item.cloudProvider || item.cloudProvider === provider)
+        (!item.cloudProvider || item.cloudProvider === browser.provider)
       ) {
         unique.set(item.path, item);
       }
     });
     return Array.from(unique.values()).sort((a, b) => a.path.localeCompare(b.path));
-  }, [files, provider]);
-
-  const loadFolder = useCallback(
-    async (
-      targetProvider: CloudProvider,
-      targetPath: string,
-      targetFolderId?: string,
-      allowRootFallback = false
-    ) => {
-      const cleanPath = targetPath.replace(/^\/+|\/+$/g, '');
-      setFolderPath(cleanPath);
-      setCurrentFolderId(targetFolderId);
-      setBreadcrumbs(prev => {
-        const derived = buildBreadcrumbsFromPath(cleanPath);
-        return derived.map(seg => {
-          const match = prev.find(p => p.path === seg.path);
-          return match?.folderId ? { ...seg, folderId: match.folderId } : seg;
-        });
-      });
-
-      if (!isBridgeConnected) {
-        // Offline / sample workspace fallback: list folders from currently loaded workspace state
-        const localDirs = files
-          .filter(
-            f =>
-              f.isDirectory &&
-              f.cloudProvider === targetProvider &&
-              (f.parentRelativePath || '') === cleanPath
-          )
-          .map(f => ({
-            itemType: 'folder' as const,
-            folderId: f.folderId,
-            name: f.name,
-            relativePath: f.path,
-            parentRelativePath: f.parentRelativePath || '',
-          }));
-        setBrowserFolders(localDirs);
-        setBrowserFiles(
-          files
-            .filter(
-              f =>
-                !f.isDirectory &&
-                !f.isUntitled &&
-                f.cloudProvider === targetProvider &&
-                (f.parentRelativePath || '') === cleanPath
-            )
-            .map(f => f.name)
-        );
-        return;
-      }
-
-      setIsLoadingFolder(true);
-      setError(null);
-      setNotice(null);
-
-      try {
-        const res = await listDriveEntries({
-          provider: targetProvider,
-          basePath: cleanPath,
-          baseFolderId: targetFolderId,
-          maxDepth: 1,
-        });
-
-        const directFolders = res.folders
-          .filter(f => f.relativePath !== cleanPath)
-          .sort((a, b) => a.name.localeCompare(b.name));
-
-        setBrowserFolders(directFolders);
-        setBrowserFiles(res.files.map(f => f.name));
-      } catch (err: any) {
-        if (allowRootFallback && cleanPath) {
-          setNotice(
-            `Folder "${cleanPath}" could not be opened directly on ${targetProvider}. Showing drive root instead.`
-          );
-          try {
-            const rootRes = await listDriveEntries({
-              provider: targetProvider,
-              basePath: '',
-              maxDepth: 1,
-            });
-            setFolderPath('');
-            setCurrentFolderId(undefined);
-            setBreadcrumbs([]);
-            setBrowserFolders(
-              rootRes.folders
-                .filter(f => f.relativePath !== '')
-                .sort((a, b) => a.name.localeCompare(b.name))
-            );
-            setBrowserFiles(rootRes.files.map(f => f.name));
-          } catch (rootErr: any) {
-            setBrowserFolders([]);
-            setBrowserFiles([]);
-            setError(rootErr?.message || `Failed to list ${targetProvider} root`);
-          }
-        } else {
-          setBrowserFolders([]);
-          setBrowserFiles([]);
-          setError(err?.message || `Failed to list folder "${cleanPath || '/'}"`);
-        }
-      } finally {
-        setIsLoadingFolder(false);
-      }
-    },
-    [isBridgeConnected, files, listDriveEntries, buildBreadcrumbsFromPath]
-  );
-
-  const initializedTargetKeyRef = React.useRef<string | null>(null);
+  }, [files, browser.provider]);
 
   // Initialize modal values whenever opened (or target file changes), without clobbering edits on background refreshes
   useEffect(() => {
     if (!isOpen || !targetFile) {
       initializedTargetKeyRef.current = null;
+      browser.invalidate();
       return;
     }
 
@@ -277,45 +148,50 @@ export const SaveAsModal: React.FC<SaveAsModalProps> = ({
     let initialFolderId: string | undefined = undefined;
 
     if (targetFile.isUntitled) {
-      // Untitled files default to the currently selected folder in the Explorer side panel
       initialProvider =
-        selectedFolder?.provider && driveOptions.includes(selectedFolder.provider)
+        selectedFolder?.provider && browser.driveOptions.includes(selectedFolder.provider)
           ? selectedFolder.provider
-          : driveOptions.includes(defaultDrive)
-            ? defaultDrive
-            : driveOptions[0];
+          : browser.driveOptions.includes(defaultDrive)
+          ? defaultDrive
+          : browser.driveOptions[0];
 
       const matchesSelectedProvider =
         selectedFolder && (!selectedFolder.provider || selectedFolder.provider === initialProvider);
       initialFolder = matchesSelectedProvider
-        ? selectedFolder.path.replace(/^\/+|\/+$/g, '')
+        ? fileSystemService.normalizeRelativePath(selectedFolder.path)
         : '';
       initialFolderId = matchesSelectedProvider ? selectedFolder.folderId : undefined;
     } else {
-      // Saved files default to their own current drive and parent folder
       initialProvider =
-        targetFile.cloudProvider && driveOptions.includes(targetFile.cloudProvider)
+        targetFile.cloudProvider && browser.driveOptions.includes(targetFile.cloudProvider)
           ? targetFile.cloudProvider
-          : driveOptions.includes(defaultDrive)
-            ? defaultDrive
-            : driveOptions[0];
-      initialFolder = (targetFile.parentRelativePath || '').replace(/^\/+|\/+$/g, '');
+          : browser.driveOptions.includes(defaultDrive)
+          ? defaultDrive
+          : browser.driveOptions[0];
+      initialFolder = fileSystemService.normalizeRelativePath(targetFile.parentRelativePath || '');
       initialFolderId = targetFile.parentId;
     }
 
-    setProvider(initialProvider);
     setFilename(targetFile.name || 'Untitled-1');
     setShowNewFolderInput(false);
     setNewFolderName('');
-    setError(null);
-    setNotice(null);
     setOverwritePending(null);
     setIsSaving(false);
 
-    loadFolder(initialProvider, initialFolder, initialFolderId, true);
-  }, [isOpen, targetFile, selectedFolder, driveOptions, defaultDrive, loadFolder]);
+    void browser.loadFolder(initialProvider, initialFolder, initialFolderId, {
+      allowRootFallback: true,
+    });
+  }, [
+    isOpen,
+    targetFile,
+    selectedFolder,
+    browser.driveOptions,
+    browser.loadFolder,
+    browser.invalidate,
+    defaultDrive,
+  ]);
 
-  // Capture Escape so it closes only this dialog cleanly
+  // Capture Escape so it closes nested prompts or this dialog cleanly without bubbling
   useEffect(() => {
     if (!isOpen) return;
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -338,62 +214,52 @@ export const SaveAsModal: React.FC<SaveAsModalProps> = ({
 
   if (!isOpen || !targetFile) return null;
 
-  const cleanFolder = folderPath.trim().replace(/^\/+|\/+$/g, '');
-  const cleanFilename = filename.trim().replace(/^\/+|\/+$/g, '');
+  const cleanFolder = fileSystemService.normalizeRelativePath(browser.folderPath);
+  const cleanFilename = fileSystemService.normalizeRelativePath(filename);
   const targetRelativePath = cleanFolder ? `${cleanFolder}/${cleanFilename}` : cleanFilename;
-  const detectedLanguage = cleanFilename ? getMonacoLanguage(cleanFilename) : 'plaintext';
+  const detectedLanguage = cleanFilename
+    ? fileSystemService.getMonacoLanguage(cleanFilename)
+    : 'plaintext';
 
   const handleOpenSubfolder = (folder: H2FolderMetadata) => {
-    const cleanSub = folder.relativePath.replace(/^\/+|\/+$/g, '');
     setOverwritePending(null);
-    setBreadcrumbs(prev => {
-      const base = buildBreadcrumbsFromPath(cleanSub);
-      return base.map((seg, idx) => {
-        if (idx === base.length - 1) {
-          return { ...seg, folderId: folder.folderId };
-        }
-        const existing = prev.find(p => p.path === seg.path);
-        return existing?.folderId ? { ...seg, folderId: existing.folderId } : seg;
-      });
-    });
-    loadFolder(provider, cleanSub, folder.folderId, false);
-  };
-
-  const handleGoUp = () => {
-    if (!cleanFolder) return;
-    const parts = cleanFolder.split('/').filter(Boolean);
-    const parentPath = parts.slice(0, -1).join('/');
-    const parentSeg = breadcrumbs.find(b => b.path === parentPath);
-    setOverwritePending(null);
-    loadFolder(provider, parentPath, parentSeg?.folderId, false);
+    void browser.openSubfolder(folder);
   };
 
   const handleCreateSubfolder = async () => {
-    const trimmed = newFolderName.trim().replace(/^\/+|\/+$/g, '');
-    if (!trimmed) return;
+    const trimmed = fileSystemService.normalizeRelativePath(newFolderName);
+    if (!trimmed) {
+      browser.setError('Please enter a valid folder name.');
+      return;
+    }
     if (!isBridgeConnected) {
-      setError('Connect Clockie H2 to create new folders on your cloud drive.');
+      browser.setError('Connect Clockie H2 to create new folders on your cloud drive.');
       return;
     }
 
     const fullNewFolderPath = cleanFolder ? `${cleanFolder}/${trimmed}` : trimmed;
     setIsCreatingFolder(true);
-    setError(null);
+    browser.setError(null);
     try {
       const res = await createRawCloudFolder({
-        provider,
+        provider: browser.provider,
         driveRoot: true,
         relativePath: fullNewFolderPath,
         parentRelativePath: cleanFolder,
-        parentFolderId: currentFolderId,
+        parentFolderId: browser.currentFolderId,
         folderName: trimmed.split('/').pop() || trimmed,
       });
       setShowNewFolderInput(false);
       setNewFolderName('');
-      const createdPath = (res.relativePath || fullNewFolderPath).replace(/^\/+|\/+$/g, '');
-      await loadFolder(provider, createdPath, res.folderId, false);
-    } catch (err: any) {
-      setError(err?.message || `Failed to create folder "${trimmed}"`);
+      const createdPath = fileSystemService.normalizeRelativePath(
+        res.relativePath || fullNewFolderPath
+      );
+      await browser.loadFolder(browser.provider, createdPath, res.folderId, {
+        allowRootFallback: false,
+      });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : undefined;
+      browser.setError(message || `Failed to create folder "${trimmed}"`);
     } finally {
       setIsCreatingFolder(false);
     }
@@ -401,11 +267,11 @@ export const SaveAsModal: React.FC<SaveAsModalProps> = ({
 
   const performSave = async (existingFileId: string | undefined, isOverwrite: boolean) => {
     setIsSaving(true);
-    setError(null);
+    browser.setError(null);
     try {
       const ok = await onConfirmSaveToCloud({
         sourceFile: targetFile,
-        provider,
+        provider: browser.provider,
         driveRoot: true,
         relativePath: targetRelativePath,
         existingFileId,
@@ -414,20 +280,22 @@ export const SaveAsModal: React.FC<SaveAsModalProps> = ({
       if (ok) {
         onClose();
       }
-    } catch (err: any) {
+    } catch (err: unknown) {
       // v1.6 create-only clash protection (expectedRevision: "NONE") returns reasonCode: "CONFLICT"
       if (err instanceof H2BridgeError && err.reasonCode === 'CONFLICT' && !isOverwrite) {
         const isSameAsSource =
           !targetFile.isUntitled &&
-          provider === targetFile.cloudProvider &&
+          browser.provider === targetFile.cloudProvider &&
           targetRelativePath === targetFile.path;
         setOverwritePending({
           relativePath: targetRelativePath,
-          existingFileId: err.fileId ?? existingFileId ?? (isSameAsSource ? targetFile.cloudFileId : undefined),
+          existingFileId:
+            err.fileId ?? existingFileId ?? (isSameAsSource ? targetFile.cloudFileId : undefined),
           isSameAsSource,
         });
       } else {
-        setError(err?.message || 'Failed to save file.');
+        const message = err instanceof Error ? err.message : undefined;
+        browser.setError(message || 'Failed to save file.');
       }
     } finally {
       setIsSaving(false);
@@ -438,29 +306,31 @@ export const SaveAsModal: React.FC<SaveAsModalProps> = ({
     if (isSaving || overwritePending) return;
 
     if (!cleanFilename) {
-      setError('Please enter a filename (e.g. notes.md or script.ts).');
+      browser.setError('Please enter a valid filename (e.g. notes.md or script.ts).');
       return;
     }
 
     if (!isBridgeConnected) {
-      setError(
+      browser.setError(
         'Extension bridge is disconnected. Connect Clockie H2 or use "Download to Computer" below.'
       );
       return;
     }
 
     if (isReadOnly || !canSave) {
-      setError('Cloud workspace is read-only. Use "Download to Computer" to save a local copy.');
+      browser.setError(
+        'Cloud workspace is read-only. Use "Download to Computer" to save a local copy.'
+      );
       return;
     }
 
     setIsSaving(true);
-    setError(null);
+    browser.setError(null);
 
     try {
       const isSameAsSource =
         !targetFile.isUntitled &&
-        provider === targetFile.cloudProvider &&
+        browser.provider === targetFile.cloudProvider &&
         targetRelativePath === targetFile.path;
 
       // Check loaded workspace files and live drive listing for an existing file collision
@@ -471,8 +341,9 @@ export const SaveAsModal: React.FC<SaveAsModalProps> = ({
         f =>
           !f.isDirectory &&
           !f.isUntitled &&
-          f.cloudProvider === provider &&
-          f.path.toLowerCase() === targetRelativePath.toLowerCase()
+          f.cloudProvider === browser.provider &&
+          fileSystemService.normalizeRelativePath(f.path).toLowerCase() ===
+            targetRelativePath.toLowerCase()
       );
       if (localMatch) {
         alreadyExists = true;
@@ -482,15 +353,16 @@ export const SaveAsModal: React.FC<SaveAsModalProps> = ({
       if (!alreadyExists && !cleanFilename.includes('/')) {
         try {
           const listing = await listDriveEntries({
-            provider,
+            provider: browser.provider,
             basePath: cleanFolder,
-            baseFolderId: currentFolderId,
+            baseFolderId: browser.currentFolderId,
             maxDepth: 1,
           });
           const match = listing.files.find(
             f =>
               f.name.toLowerCase() === cleanFilename.toLowerCase() ||
-              f.relativePath.toLowerCase() === targetRelativePath.toLowerCase()
+              fileSystemService.normalizeRelativePath(f.relativePath).toLowerCase() ===
+                targetRelativePath.toLowerCase()
           );
           if (match) {
             alreadyExists = true;
@@ -512,8 +384,9 @@ export const SaveAsModal: React.FC<SaveAsModalProps> = ({
       }
 
       await performSave(undefined, false);
-    } catch (err: any) {
-      setError(err?.message || 'Failed to save file.');
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : undefined;
+      browser.setError(message || 'Failed to save file.');
       setIsSaving(false);
     }
   };
@@ -534,7 +407,9 @@ export const SaveAsModal: React.FC<SaveAsModalProps> = ({
             </div>
             <div className="min-w-0">
               <h2 className="text-sm font-bold text-slate-900 dark:text-white truncate">
-                {targetFile.isUntitled ? `Save "${targetFile.name}"` : `Save "${targetFile.name}" As...`}
+                {targetFile.isUntitled
+                  ? `Save "${targetFile.name}"`
+                  : `Save "${targetFile.name}" As...`}
               </h2>
               <p className="text-[11.5px] text-slate-500 dark:text-zinc-400 truncate">
                 Choose a destination drive, folder (from Explorer or any connected drive), and filename.
@@ -565,18 +440,17 @@ export const SaveAsModal: React.FC<SaveAsModalProps> = ({
               </span>
             </div>
             <div className="flex flex-wrap items-center gap-1.5">
-              {driveOptions.map(drive => (
+              {browser.driveOptions.map(drive => (
                 <button
                   key={drive}
                   type="button"
                   onClick={() => {
-                    setProvider(drive);
                     setOverwritePending(null);
                     setShowNewFolderInput(false);
-                    loadFolder(drive, '', undefined, false);
+                    void browser.switchDrive(drive);
                   }}
                   className={`px-3 py-1.5 rounded-lg text-xs font-mono border transition flex items-center gap-1.5 ${
-                    provider === drive
+                    browser.provider === drive
                       ? 'bg-blue-600 text-white border-blue-600 font-semibold shadow-2xs'
                       : 'bg-slate-50 dark:bg-zinc-900 text-slate-700 dark:text-zinc-300 border-slate-200 dark:border-zinc-700 hover:border-blue-400'
                   }`}
@@ -593,14 +467,16 @@ export const SaveAsModal: React.FC<SaveAsModalProps> = ({
             <div className="space-y-1.5">
               <label className="font-medium text-slate-700 dark:text-zinc-300 flex items-center gap-1.5">
                 <FolderOpen className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-                <span>Quick Jump to Loaded Explorer Folders ({provider})</span>
+                <span>Quick Jump to Loaded Explorer Folders ({browser.provider})</span>
               </label>
               <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto p-2 rounded-lg border border-slate-200 dark:border-zinc-800 bg-slate-50/70 dark:bg-zinc-900/40">
                 <button
                   type="button"
                   onClick={() => {
                     setOverwritePending(null);
-                    loadFolder(provider, '', undefined, false);
+                    void browser.loadFolder(browser.provider, '', undefined, {
+                      allowRootFallback: false,
+                    });
                   }}
                   className={`px-2 py-1 rounded text-[11px] font-mono border transition ${
                     cleanFolder === ''
@@ -616,7 +492,9 @@ export const SaveAsModal: React.FC<SaveAsModalProps> = ({
                     type="button"
                     onClick={() => {
                       setOverwritePending(null);
-                      loadFolder(provider, dir.path, dir.folderId, false);
+                      void browser.loadFolder(browser.provider, dir.path, dir.folderId, {
+                        allowRootFallback: false,
+                      });
                     }}
                     className={`px-2 py-1 rounded text-[11px] font-mono border transition ${
                       cleanFolder === dir.path
@@ -640,20 +518,24 @@ export const SaveAsModal: React.FC<SaveAsModalProps> = ({
                   type="button"
                   onClick={() => {
                     setOverwritePending(null);
-                    loadFolder(provider, '', undefined, false);
+                    void browser.loadFolder(browser.provider, '', undefined, {
+                      allowRootFallback: false,
+                    });
                   }}
                   className="px-1.5 py-0.5 rounded hover:bg-slate-200/70 dark:hover:bg-zinc-800 text-blue-600 dark:text-blue-400 font-semibold"
                 >
-                  {provider}:/
+                  {browser.provider}:/
                 </button>
-                {breadcrumbs.map(seg => (
+                {browser.breadcrumbs.map(seg => (
                   <React.Fragment key={seg.path}>
                     <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                     <button
                       type="button"
                       onClick={() => {
                         setOverwritePending(null);
-                        loadFolder(provider, seg.path, seg.folderId, false);
+                        void browser.loadFolder(browser.provider, seg.path, seg.folderId, {
+                          allowRootFallback: false,
+                        });
                       }}
                       className="px-1.5 py-0.5 rounded hover:bg-slate-200/70 dark:hover:bg-zinc-800 text-slate-700 dark:text-zinc-300 truncate max-w-[140px]"
                       title={seg.path}
@@ -678,8 +560,11 @@ export const SaveAsModal: React.FC<SaveAsModalProps> = ({
                 )}
                 <button
                   type="button"
-                  onClick={handleGoUp}
-                  disabled={!cleanFolder || isLoadingFolder}
+                  onClick={() => {
+                    setOverwritePending(null);
+                    void browser.navigateUp();
+                  }}
+                  disabled={!cleanFolder || browser.isLoading}
                   className="p-1.5 rounded border border-slate-200 dark:border-zinc-700 hover:bg-slate-200/70 dark:hover:bg-zinc-800 disabled:opacity-40 text-slate-600 dark:text-zinc-300 transition"
                   title="Up one folder"
                 >
@@ -687,12 +572,16 @@ export const SaveAsModal: React.FC<SaveAsModalProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => loadFolder(provider, cleanFolder, currentFolderId, false)}
-                  disabled={isLoadingFolder}
+                  onClick={() =>
+                    void browser.loadFolder(browser.provider, cleanFolder, browser.currentFolderId, {
+                      allowRootFallback: false,
+                    })
+                  }
+                  disabled={browser.isLoading}
                   className="p-1.5 rounded border border-slate-200 dark:border-zinc-700 hover:bg-slate-200/70 dark:hover:bg-zinc-800 disabled:opacity-40 text-slate-600 dark:text-zinc-300 transition"
                   title="Refresh folder contents"
                 >
-                  <RefreshCw className={`w-3.5 h-3.5 ${isLoadingFolder ? 'animate-spin' : ''}`} />
+                  <RefreshCw className={`w-3.5 h-3.5 ${browser.isLoading ? 'animate-spin' : ''}`} />
                 </button>
               </div>
             </div>
@@ -708,16 +597,16 @@ export const SaveAsModal: React.FC<SaveAsModalProps> = ({
                   onKeyDown={e => {
                     if (e.key === 'Enter') {
                       e.preventDefault();
-                      handleCreateSubfolder();
+                      void handleCreateSubfolder();
                     }
                   }}
-                  placeholder={`New folder inside ${cleanFolder || `${provider}:/`}`}
+                  placeholder={`New folder inside ${cleanFolder || `${browser.provider}:/`}`}
                   className="flex-1 px-2.5 py-1 rounded border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-slate-900 dark:text-white font-mono text-xs focus:outline-none focus:ring-2 focus:ring-blue-500/50"
                 />
                 <button
                   type="button"
                   disabled={!newFolderName.trim() || isCreatingFolder}
-                  onClick={handleCreateSubfolder}
+                  onClick={() => void handleCreateSubfolder()}
                   className="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 disabled:opacity-45 text-white font-medium text-xs flex items-center gap-1 transition"
                 >
                   {isCreatingFolder && <Loader2 className="w-3 h-3 animate-spin" />}
@@ -728,39 +617,43 @@ export const SaveAsModal: React.FC<SaveAsModalProps> = ({
 
             {/* Subfolders List */}
             <div className="max-h-44 min-h-[120px] overflow-y-auto p-2 space-y-1 bg-white dark:bg-[#111114]">
-              {isLoadingFolder ? (
+              {browser.isLoading ? (
                 <div className="h-28 flex items-center justify-center gap-2 text-slate-500 dark:text-zinc-400">
                   <Loader2 className="w-4 h-4 animate-spin text-blue-600 dark:text-blue-400" />
-                  <span>Loading folders from {provider}...</span>
+                  <span>Loading folders from {browser.provider}...</span>
                 </div>
-              ) : browserFolders.length === 0 ? (
+              ) : browser.folders.length === 0 ? (
                 <div className="h-24 flex flex-col items-center justify-center text-center text-slate-500 dark:text-zinc-500">
                   <Folder className="w-6 h-6 mb-1 opacity-40" />
-                  <div>No subfolders in {cleanFolder ? `${provider}/${cleanFolder}` : `${provider}:/`}</div>
-                  {browserFiles.length > 0 && (
+                  <div>
+                    No subfolders in{' '}
+                    {cleanFolder ? `${browser.provider}/${cleanFolder}` : `${browser.provider}:/`}
+                  </div>
+                  {browser.files.length > 0 && (
                     <div className="text-[11px] text-slate-400 dark:text-zinc-500 mt-0.5">
-                      {browserFiles.length} file{browserFiles.length === 1 ? '' : 's'} currently in this folder
+                      {browser.files.length} file{browser.files.length === 1 ? '' : 's'} currently
+                      in this folder
                     </div>
                   )}
                 </div>
               ) : (
-                browserFolders.map(folder => (
-                  <div
-                    key={`${folder.provider || provider}:${folder.relativePath}`}
-                    onDoubleClick={() => handleOpenSubfolder(folder)}
+                browser.folders.map(folder => (
+                  <button
+                    key={`${folder.provider || browser.provider}:${folder.relativePath}`}
+                    type="button"
                     onClick={() => handleOpenSubfolder(folder)}
-                    className="flex items-center justify-between px-3 py-1.5 rounded-lg border border-slate-200/80 dark:border-zinc-800 bg-slate-50/70 dark:bg-zinc-900/50 hover:border-blue-400 dark:hover:border-blue-500/60 hover:bg-blue-50/50 dark:hover:bg-blue-950/30 cursor-pointer transition"
+                    className="w-full text-left flex items-center justify-between px-3 py-1.5 rounded-lg border border-slate-200/80 dark:border-zinc-800 bg-slate-50/70 dark:bg-zinc-900/50 hover:border-blue-400 dark:hover:border-blue-500/60 hover:bg-blue-50/50 dark:hover:bg-blue-950/30 cursor-pointer transition"
                   >
-                    <div className="flex items-center gap-2 min-w-0">
+                    <span className="flex items-center gap-2 min-w-0">
                       <Folder className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
                       <span className="truncate font-medium text-slate-800 dark:text-zinc-200">
                         {folder.name}
                       </span>
-                    </div>
+                    </span>
                     <span className="text-[11px] text-blue-600 dark:text-blue-400 font-medium shrink-0">
                       Open
                     </span>
-                  </div>
+                  </button>
                 ))
               )}
             </div>
@@ -774,10 +667,9 @@ export const SaveAsModal: React.FC<SaveAsModalProps> = ({
               </label>
               <input
                 type="text"
-                value={folderPath}
+                value={browser.folderPath}
                 onChange={e => {
-                  setFolderPath(e.target.value);
-                  setCurrentFolderId(undefined);
+                  browser.setManualFolderPath(e.target.value);
                   setOverwritePending(null);
                 }}
                 placeholder="e.g. projects/notes"
@@ -806,7 +698,7 @@ export const SaveAsModal: React.FC<SaveAsModalProps> = ({
                 onKeyDown={e => {
                   if (e.key === 'Enter' && !overwritePending) {
                     e.preventDefault();
-                    handleAttemptSave();
+                    void handleAttemptSave();
                   }
                 }}
                 placeholder="example.ts"
@@ -819,15 +711,17 @@ export const SaveAsModal: React.FC<SaveAsModalProps> = ({
           <div className="px-3 py-2 rounded-lg bg-slate-100 dark:bg-zinc-900/70 border border-slate-200 dark:border-zinc-800 text-[11px] font-mono text-slate-600 dark:text-zinc-400 break-all">
             Destination:{' '}
             <strong className="text-slate-900 dark:text-zinc-200">
-              {cleanFilename ? `${provider}/${targetRelativePath}` : `${provider}/(enter filename)`}
+              {cleanFilename
+                ? `${browser.provider}/${targetRelativePath}`
+                : `${browser.provider}/(enter filename)`}
             </strong>
           </div>
 
           {/* Notices / Errors */}
-          {notice && (
+          {browser.notice && (
             <div className="px-3 py-2 rounded-lg bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-500/30 text-xs text-blue-800 dark:text-blue-200 flex items-center gap-2">
               <AlertCircle className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
-              <span>{notice}</span>
+              <span>{browser.notice}</span>
             </div>
           )}
 
@@ -846,9 +740,9 @@ export const SaveAsModal: React.FC<SaveAsModalProps> = ({
                 <div className="text-xs leading-relaxed">
                   <strong>File already exists:</strong>{' '}
                   <span className="font-mono">
-                    {provider}/{overwritePending.relativePath}
+                    {browser.provider}/{overwritePending.relativePath}
                   </span>{' '}
-                  already exists on {provider}. Do you want to overwrite it?
+                  already exists on {browser.provider}. Do you want to overwrite it?
                 </div>
               </div>
               <div className="flex items-center justify-end gap-2">
@@ -863,7 +757,7 @@ export const SaveAsModal: React.FC<SaveAsModalProps> = ({
                 <button
                   type="button"
                   disabled={isSaving}
-                  onClick={() => performSave(overwritePending.existingFileId, true)}
+                  onClick={() => void performSave(overwritePending.existingFileId, true)}
                   className="px-3 py-1 rounded-md bg-red-600 hover:bg-red-500 text-white font-semibold text-xs flex items-center gap-1.5 transition"
                 >
                   {isSaving && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
@@ -873,9 +767,9 @@ export const SaveAsModal: React.FC<SaveAsModalProps> = ({
             </div>
           )}
 
-          {error && (
+          {browser.error && (
             <div className="px-3 py-2 rounded-lg bg-red-50 dark:bg-red-950/50 border border-red-300 dark:border-red-500/40 text-xs text-red-800 dark:text-red-200">
-              {error}
+              {browser.error}
             </div>
           )}
         </div>
@@ -885,7 +779,10 @@ export const SaveAsModal: React.FC<SaveAsModalProps> = ({
           <button
             type="button"
             onClick={() => {
-              onDownloadLocalFallback(targetFile, cleanFilename || targetFile.name || 'untitled.txt');
+              onDownloadLocalFallback(
+                targetFile,
+                cleanFilename || targetFile.name || 'untitled.txt'
+              );
               onClose();
             }}
             className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-800 hover:bg-slate-100 dark:hover:bg-zinc-700 text-slate-700 dark:text-zinc-200 font-medium flex items-center gap-1.5 transition"
@@ -905,11 +802,21 @@ export const SaveAsModal: React.FC<SaveAsModalProps> = ({
             </button>
             <button
               type="button"
-              disabled={!isBridgeConnected || isReadOnly || !canSave || isSaving || Boolean(overwritePending)}
-              onClick={handleAttemptSave}
+              disabled={
+                !isBridgeConnected ||
+                isReadOnly ||
+                !canSave ||
+                isSaving ||
+                Boolean(overwritePending)
+              }
+              onClick={() => void handleAttemptSave()}
               className="px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-45 text-white font-semibold flex items-center gap-1.5 transition"
             >
-              {isSaving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
+              {isSaving ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Save className="w-3.5 h-3.5" />
+              )}
               <span>{targetFile.isUntitled ? 'Save File' : 'Save As'}</span>
             </button>
           </div>

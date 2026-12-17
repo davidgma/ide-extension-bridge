@@ -2,13 +2,15 @@
  * Unsaved Changes Tab Close Confirmation Modal.
  * Prompts the user when closing one or more editor tabs that contain unsaved edits,
  * avoiding browser window.confirm() per runtime guidelines.
+ * Intentionally requires an explicit button action or Escape (no accidental backdrop dismissal).
  *
  * Official Documentation:
  * - React: https://react.dev/reference/react
  * - Lucide React Icons: https://lucide.dev/guide/packages/lucide-react
+ * - WAI-ARIA Alert Dialog Pattern: https://www.w3.org/WAI/ARIA/apg/patterns/alertdialog/
  */
 
-import React, { useEffect } from 'react';
+import React, { useEffect, useRef } from 'react';
 import { AlertTriangle, Save, Trash2, X } from 'lucide-react';
 import { CloudFile } from '../types/ide';
 
@@ -32,8 +34,15 @@ export const UnsavedChangesModal: React.FC<UnsavedChangesModalProps> = ({
   onDiscardAndClose,
   onCancel,
 }) => {
+  const saveButtonRef = useRef<HTMLButtonElement>(null);
+
+  // Move keyboard focus onto the safe primary Save action when the modal opens
   useEffect(() => {
-    if (!request) return;
+    if (!request || request.dirtyFiles.length === 0) return;
+    const focusTimer = window.setTimeout(() => {
+      saveButtonRef.current?.focus();
+    }, 30);
+
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
@@ -42,10 +51,13 @@ export const UnsavedChangesModal: React.FC<UnsavedChangesModalProps> = ({
       }
     };
     window.addEventListener('keydown', handleKeyDown, true);
-    return () => window.removeEventListener('keydown', handleKeyDown, true);
+    return () => {
+      window.clearTimeout(focusTimer);
+      window.removeEventListener('keydown', handleKeyDown, true);
+    };
   }, [request, onCancel]);
 
-  if (!request) return null;
+  if (!request || request.dirtyFiles.length === 0) return null;
 
   const isSingle = request.dirtyFiles.length === 1;
   const singleFile = isSingle ? request.dirtyFiles[0] : null;
@@ -54,18 +66,18 @@ export const UnsavedChangesModal: React.FC<UnsavedChangesModalProps> = ({
   return (
     <div className="fixed inset-0 z-[70] flex items-center justify-center bg-slate-900/55 dark:bg-black/75 backdrop-blur-xs p-4">
       <div
-        role="dialog"
+        role="alertdialog"
         aria-modal="true"
-        aria-label="Unsaved Changes"
+        aria-labelledby="unsaved-changes-title"
         className="w-full max-w-md bg-white dark:bg-[#18181b] border border-slate-200 dark:border-zinc-700 rounded-2xl shadow-2xl overflow-hidden select-auto"
       >
         {/* Header */}
         <div className="flex items-center justify-between px-5 py-3.5 border-b border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-900/80">
           <div className="flex items-center gap-2.5">
             <div className="p-2 rounded-xl bg-red-500/10 border border-red-500/30 text-red-600 dark:text-red-400">
-              <AlertTriangle className="w-4 h-4" />
+              <AlertTriangle className="w-4 h-4" aria-hidden="true" />
             </div>
-            <h2 className="text-sm font-bold text-slate-900 dark:text-white">
+            <h2 id="unsaved-changes-title" className="text-sm font-bold text-slate-900 dark:text-white">
               Unsaved Changes
             </h2>
           </div>
@@ -73,7 +85,8 @@ export const UnsavedChangesModal: React.FC<UnsavedChangesModalProps> = ({
             type="button"
             onClick={onCancel}
             className="p-1 rounded-lg hover:bg-slate-200 dark:hover:bg-zinc-800 text-slate-500 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-white transition"
-            title="Cancel"
+            title="Cancel (Esc)"
+            aria-label="Cancel"
           >
             <X className="w-4 h-4" />
           </button>
@@ -123,15 +136,16 @@ export const UnsavedChangesModal: React.FC<UnsavedChangesModalProps> = ({
             onClick={onDiscardAndClose}
             className="px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-500 text-white font-medium flex items-center gap-1.5 transition"
           >
-            <Trash2 className="w-3.5 h-3.5" />
+            <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
             <span>Don&apos;t Save</span>
           </button>
           <button
+            ref={saveButtonRef}
             type="button"
             onClick={onSaveAndClose}
-            className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold flex items-center gap-1.5 transition"
+            className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold flex items-center gap-1.5 transition focus:outline-none focus:ring-2 focus:ring-emerald-400"
           >
-            <Save className="w-3.5 h-3.5" />
+            <Save className="w-3.5 h-3.5" aria-hidden="true" />
             <span>
               {isSingle && hasUntitled
                 ? 'Save As...'

@@ -1,15 +1,19 @@
 /**
- * Full-Page Extension Bridge Debugger Editor Tab View (Step 2).
- * Replaces the old bottom ExtensionDebugger drawer with a full-bleed editor tab
- * displaying live outgoing/incoming message packets, requestId correlation,
- * per-tab sessionStorage ID, sessionMode, launchedScope, drives, and capabilities.
+ * Full-Page Extension Bridge Debugger Editor Tab View.
+ * Displays live outgoing/incoming message packets, requestId correlation, per-tab sessionStorage
+ * ID, sessionMode, launchedScope, drives, and capabilities.
+ *
+ * Delegates unified packet classification (fixing prior CONFLICT/TIMEOUT filter discrepancies),
+ * safe truncated payload previews, capability/drive badge formatting, and full JSON debug report
+ * assembly to `bridgeDiagnosticsPresenter`.
  *
  * Official Documentation:
  * - Window.postMessage: https://developer.mozilla.org/en-US/docs/Web/API/Window/postMessage
  * - Window.sessionStorage: https://developer.mozilla.org/en-US/docs/Web/API/Window/sessionStorage
+ * - Clipboard API: https://developer.mozilla.org/en-US/docs/Web/API/Clipboard/writeText
  */
 
-import React, { useState } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   ArrowUpRight,
   ArrowDownLeft,
@@ -23,10 +27,15 @@ import {
   Bug,
   Globe,
   Plug,
+  AlertCircle,
 } from 'lucide-react';
 import { BridgeMessage, ExtensionStatus, ExtensionHandshakeInfo } from '../types/ide';
-import { H2_PROTOCOL_VERSION, H2_SESSION_STORAGE_KEY } from '../utils/h2BridgeClient';
-import { formatFileSize } from '../utils/fileSystem';
+import { H2_PROTOCOL_VERSION, H2_SESSION_STORAGE_KEY } from '../services/H2BridgeClient';
+import {
+  bridgeDiagnosticsPresenter,
+  BridgeLogFilter,
+} from '../core/BridgeDiagnosticsPresenter';
+import { APP_TARGET_HOST, APP_TARGET_URL } from '../data/appMetadata';
 
 interface ExtensionDebuggerPageProps {
   sessionId: string | null;
@@ -51,15 +60,29 @@ export const ExtensionDebuggerPage: React.FC<ExtensionDebuggerPageProps> = ({
   onClearLogs,
   onConnectBridge,
 }) => {
-  const [filter, setFilter] = useState<'all' | 'outgoing' | 'incoming' | 'fileOps' | 'push' | 'errors'>('all');
+  const [filter, setFilter] = useState<BridgeLogFilter>('all');
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [isLogCopied, setIsLogCopied] = useState(false);
+  const [copyError, setCopyError] = useState<string | null>(null);
   const [showTargetDetails, setShowTargetDetails] = useState(true);
 
-  const currentUrl = typeof window !== 'undefined' ? window.location.href : 'https://ide.freshfood.rocks/';
-  const currentOrigin = typeof window !== 'undefined' ? window.location.origin : 'https://ide.freshfood.rocks';
-  const currentHost = typeof window !== 'undefined' ? window.location.host : 'ide.freshfood.rocks';
+  const copiedIdTimerRef = useRef<number | null>(null);
+  const logCopiedTimerRef = useRef<number | null>(null);
+  const copyErrorTimerRef = useRef<number | null>(null);
+
+  // Clean up all copy-feedback timers on unmount
+  useEffect(() => {
+    return () => {
+      if (copiedIdTimerRef.current !== null) window.clearTimeout(copiedIdTimerRef.current);
+      if (logCopiedTimerRef.current !== null) window.clearTimeout(logCopiedTimerRef.current);
+      if (copyErrorTimerRef.current !== null) window.clearTimeout(copyErrorTimerRef.current);
+    };
+  }, []);
+
+  const currentUrl = typeof window !== 'undefined' ? window.location.href : `${APP_TARGET_URL}/`;
+  const currentOrigin = typeof window !== 'undefined' ? window.location.origin : APP_TARGET_URL;
+  const currentHost = typeof window !== 'undefined' ? window.location.host : APP_TARGET_HOST;
   const currentPort =
     typeof window !== 'undefined'
       ? window.location.port || (window.location.protocol === 'https:' ? '443' : '80')
@@ -69,75 +92,84 @@ export const ExtensionDebuggerPage: React.FC<ExtensionDebuggerPageProps> = ({
     setExpandedIds(prev => ({ ...prev, [id]: !prev[id] }));
   };
 
-  const handleCopyMessage = (msg: BridgeMessage, e: React.MouseEvent) => {
-    e.stopPropagation();
-    navigator.clipboard.writeText(JSON.stringify(msg, null, 2));
-    setCopiedId(msg.id);
-    setTimeout(() => setCopiedId(null), 2000);
+  const showCopyError = (message: string) => {
+    setCopyError(message);
+    if (copyErrorTimerRef.current !== null) window.clearTimeout(copyErrorTimerRef.current);
+    copyErrorTimerRef.current = window.setTimeout(() => {
+      setCopyError(null);
+      copyErrorTimerRef.current = null;
+    }, 3000);
   };
 
-  const handleCopyAllLogs = () => {
-    const debugReport = {
-      timestamp: new Date().toISOString(),
-      protocol: 'H2_CLOUD_BRIDGE',
-      protocolVersion: H2_PROTOCOL_VERSION,
-      storageKey: H2_SESSION_STORAGE_KEY,
+  const writeClipboardSafely = async (text: string): Promise<boolean> => {
+    try {
+      if (!navigator.clipboard?.writeText) {
+        throw new Error('Clipboard API is unavailable in this browser context.');
+      }
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      showCopyError('Unable to copy to clipboard. Check browser clipboard permissions.');
+      return false;
+    }
+  };
+
+  const handleCopyMessage = async (msg: BridgeMessage, e: React.MouseEvent) => {
+    e.stopPropagation();
+    const ok = await writeClipboardSafely(JSON.stringify(msg, null, 2));
+    if (!ok) return;
+    setCopiedId(msg.id);
+    if (copiedIdTimerRef.current !== null) window.clearTimeout(copiedIdTimerRef.current);
+    copiedIdTimerRef.current = window.setTimeout(() => {
+      setCopiedId(null);
+      copiedIdTimerRef.current = null;
+    }, 2000);
+  };
+
+  const handleCopyAllLogs = async () => {
+    const reportJson = bridgeDiagnosticsPresenter.buildDebugReport({
       sessionId,
       extensionStatus,
       connectionError,
       connectionReasonCode,
       handshakeInfo,
+      messagesLog,
       environment: {
         url: currentUrl,
         origin: currentOrigin,
         host: currentHost,
         port: currentPort,
       },
-      messagesCount: messagesLog.length,
-      messages: messagesLog,
-    };
-    navigator.clipboard.writeText(JSON.stringify(debugReport, null, 2));
+    });
+    const ok = await writeClipboardSafely(reportJson);
+    if (!ok) return;
     setIsLogCopied(true);
-    setTimeout(() => setIsLogCopied(false), 2000);
+    if (logCopiedTimerRef.current !== null) window.clearTimeout(logCopiedTimerRef.current);
+    logCopiedTimerRef.current = window.setTimeout(() => {
+      setIsLogCopied(false);
+      logCopiedTimerRef.current = null;
+    }, 2000);
   };
 
-  const filteredMessages = messagesLog.filter(msg => {
-    if (filter === 'outgoing') return msg.direction === 'outgoing';
-    if (filter === 'incoming') return msg.direction === 'incoming';
-    if (filter === 'push') {
-      return (
-        msg.type.includes('CHANGED_EVENT') ||
-        msg.type.includes('OBSERVE') ||
-        msg.type.includes('UNOBSERVE')
-      );
-    }
-    if (filter === 'fileOps') {
-      return (
-        msg.type.includes('STAT_FILE') ||
-        msg.type.includes('READ_FILE') ||
-        msg.type.includes('SAVE_FILE') ||
-        msg.type.includes('DELETE_FILE') ||
-        msg.type.includes('CREATE_FOLDER') ||
-        msg.type.includes('DELETE_FOLDER') ||
-        msg.type.includes('MOVE_FILE') ||
-        msg.type.includes('MOVE_FOLDER') ||
-        msg.type.includes('TREE') ||
-        msg.type.includes('LIST_FOLDER')
-      );
-    }
-    if (filter === 'errors') {
-      return (
-        msg.type.includes('ERROR') ||
-        msg.type.includes('FAILED') ||
-        msg.type.includes('REFUSED') ||
-        msg.type.includes('CONFLICT') ||
-        msg.type.includes('PAYLOAD_TOO_LARGE') ||
-        msg.status === 'error' ||
-        msg.status === 'timeout'
-      );
-    }
-    return true;
-  });
+  const filterCounts = useMemo(
+    () => bridgeDiagnosticsPresenter.countByFilter(messagesLog),
+    [messagesLog]
+  );
+
+  const filteredMessages = useMemo(
+    () => bridgeDiagnosticsPresenter.filterMessages(messagesLog, filter),
+    [messagesLog, filter]
+  );
+
+  const driveBadges = useMemo(
+    () => bridgeDiagnosticsPresenter.formatDriveBadges(handshakeInfo?.drives),
+    [handshakeInfo?.drives]
+  );
+
+  const capabilityBadges = useMemo(
+    () => bridgeDiagnosticsPresenter.formatRawCapabilityBadges(handshakeInfo?.capabilities),
+    [handshakeInfo?.capabilities]
+  );
 
   return (
     <div className="h-full w-full flex flex-col bg-slate-50 dark:bg-[#121214] font-mono text-xs select-auto overflow-hidden">
@@ -145,7 +177,7 @@ export const ExtensionDebuggerPage: React.FC<ExtensionDebuggerPageProps> = ({
       <div className="flex flex-wrap items-center justify-between px-4 py-2.5 bg-slate-100 dark:bg-[#1a1a1e] border-b border-slate-200 dark:border-zinc-800 select-auto gap-2 shrink-0">
         <div className="flex items-center gap-2 flex-wrap">
           <div className="p-1.5 rounded bg-emerald-100 dark:bg-emerald-950 border border-emerald-500/40 text-emerald-700 dark:text-emerald-400">
-            <Bug className="w-4 h-4" />
+            <Bug className="w-4 h-4" aria-hidden="true" />
           </div>
           <span className="font-bold text-slate-900 dark:text-white text-sm tracking-tight font-sans">
             Bridge Interactions Log (v{H2_PROTOCOL_VERSION})
@@ -156,10 +188,10 @@ export const ExtensionDebuggerPage: React.FC<ExtensionDebuggerPageProps> = ({
               extensionStatus === 'connected'
                 ? 'bg-emerald-50 dark:bg-emerald-950/80 text-emerald-700 dark:text-emerald-300 border-emerald-500/40 dark:border-emerald-500/50'
                 : extensionStatus === 'connecting'
-                ? 'bg-blue-50 dark:bg-blue-950/80 text-blue-700 dark:text-blue-300 border-blue-500/40 dark:border-blue-500/50'
-                : connectionReasonCode
-                ? 'bg-red-50 dark:bg-red-950/80 text-red-700 dark:text-red-300 border-red-500/40 dark:border-red-500/50'
-                : 'bg-white dark:bg-zinc-900 text-slate-600 dark:text-zinc-400 border-slate-300 dark:border-zinc-700'
+                  ? 'bg-blue-50 dark:bg-blue-950/80 text-blue-700 dark:text-blue-300 border-blue-500/40 dark:border-blue-500/50'
+                  : connectionReasonCode
+                    ? 'bg-red-50 dark:bg-red-950/80 text-red-700 dark:text-red-300 border-red-500/40 dark:border-red-500/50'
+                    : 'bg-white dark:bg-zinc-900 text-slate-600 dark:text-zinc-400 border-slate-300 dark:border-zinc-700'
             }`}
           >
             <span
@@ -167,39 +199,41 @@ export const ExtensionDebuggerPage: React.FC<ExtensionDebuggerPageProps> = ({
                 extensionStatus === 'connected'
                   ? 'bg-emerald-500 dark:bg-emerald-400 animate-pulse'
                   : extensionStatus === 'connecting'
-                  ? 'bg-blue-500 dark:bg-blue-400 animate-pulse'
-                  : connectionReasonCode
-                  ? 'bg-red-500 dark:bg-red-400'
-                  : 'bg-slate-400 dark:bg-zinc-500'
+                    ? 'bg-blue-500 dark:bg-blue-400 animate-pulse'
+                    : connectionReasonCode
+                      ? 'bg-red-500 dark:bg-red-400'
+                      : 'bg-slate-400 dark:bg-zinc-500'
               }`}
             />
             <span>
               {extensionStatus === 'connected'
                 ? `${handshakeInfo?.sessionMode || 'connected'} • ${handshakeInfo?.accessMode || 'readwrite'} (${handshakeInfo?.provider || 'extension'})`
                 : extensionStatus === 'connecting'
-                ? 'Connecting...'
-                : connectionReasonCode || 'Standalone'}
+                  ? 'Connecting...'
+                  : connectionReasonCode || 'Standalone'}
             </span>
           </div>
 
           <button
             type="button"
-            onClick={() => setShowTargetDetails(!showTargetDetails)}
+            aria-pressed={showTargetDetails}
+            onClick={() => setShowTargetDetails(prev => !prev)}
             className={`px-2 py-0.5 rounded text-[10px] border transition flex items-center gap-1 ${
               showTargetDetails
                 ? 'bg-white dark:bg-zinc-800 text-emerald-700 dark:text-emerald-300 border-emerald-500/40 shadow-2xs'
                 : 'bg-slate-200/70 dark:bg-zinc-900 text-slate-600 dark:text-zinc-400 border-slate-300 dark:border-zinc-800'
             }`}
           >
-            <Globe className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />
-            <span>Session & Target Specs</span>
+            <Globe className="w-3 h-3 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+            <span>Session &amp; Target Specs</span>
           </button>
         </div>
 
         {/* Filters */}
-        <div className="flex items-center gap-1 bg-white dark:bg-zinc-900/90 rounded border border-slate-200 dark:border-zinc-800 p-0.5">
+        <div className="flex items-center gap-1 bg-white dark:bg-zinc-900/90 rounded border border-slate-200 dark:border-zinc-800 p-0.5 flex-wrap">
           <button
             type="button"
+            aria-pressed={filter === 'all'}
             onClick={() => setFilter('all')}
             className={`px-2 py-0.5 rounded text-[10px] transition ${
               filter === 'all'
@@ -207,10 +241,11 @@ export const ExtensionDebuggerPage: React.FC<ExtensionDebuggerPageProps> = ({
                 : 'text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-white'
             }`}
           >
-            All ({messagesLog.length})
+            All ({filterCounts.all})
           </button>
           <button
             type="button"
+            aria-pressed={filter === 'outgoing'}
             onClick={() => setFilter('outgoing')}
             className={`px-2 py-0.5 rounded text-[10px] transition ${
               filter === 'outgoing'
@@ -218,10 +253,11 @@ export const ExtensionDebuggerPage: React.FC<ExtensionDebuggerPageProps> = ({
                 : 'text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-white'
             }`}
           >
-            Outgoing ↗
+            Outgoing ↗ ({filterCounts.outgoing})
           </button>
           <button
             type="button"
+            aria-pressed={filter === 'incoming'}
             onClick={() => setFilter('incoming')}
             className={`px-2 py-0.5 rounded text-[10px] transition ${
               filter === 'incoming'
@@ -229,10 +265,11 @@ export const ExtensionDebuggerPage: React.FC<ExtensionDebuggerPageProps> = ({
                 : 'text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-white'
             }`}
           >
-            Incoming ↙
+            Incoming ↙ ({filterCounts.incoming})
           </button>
           <button
             type="button"
+            aria-pressed={filter === 'fileOps'}
             onClick={() => setFilter('fileOps')}
             className={`px-2 py-0.5 rounded text-[10px] transition ${
               filter === 'fileOps'
@@ -240,10 +277,11 @@ export const ExtensionDebuggerPage: React.FC<ExtensionDebuggerPageProps> = ({
                 : 'text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-white'
             }`}
           >
-            Tree / File Ops
+            Tree / File Ops ({filterCounts.fileOps})
           </button>
           <button
             type="button"
+            aria-pressed={filter === 'push'}
             onClick={() => setFilter('push')}
             className={`px-2 py-0.5 rounded text-[10px] transition ${
               filter === 'push'
@@ -251,10 +289,11 @@ export const ExtensionDebuggerPage: React.FC<ExtensionDebuggerPageProps> = ({
                 : 'text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-white'
             }`}
           >
-            Watch / Push
+            Watch / Push ({filterCounts.push})
           </button>
           <button
             type="button"
+            aria-pressed={filter === 'errors'}
             onClick={() => setFilter('errors')}
             className={`px-2 py-0.5 rounded text-[10px] transition ${
               filter === 'errors'
@@ -262,7 +301,7 @@ export const ExtensionDebuggerPage: React.FC<ExtensionDebuggerPageProps> = ({
                 : 'text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-white'
             }`}
           >
-            Errors
+            Errors ({filterCounts.errors})
           </button>
         </div>
 
@@ -274,7 +313,7 @@ export const ExtensionDebuggerPage: React.FC<ExtensionDebuggerPageProps> = ({
             className="flex items-center gap-1 px-2.5 py-1 rounded bg-blue-600 hover:bg-blue-500 text-white text-[11px] font-sans font-medium transition"
             title={`Send H2_CONNECT_REQ (Protocol v${H2_PROTOCOL_VERSION})`}
           >
-            <Plug className="w-3 h-3" />
+            <Plug className="w-3 h-3" aria-hidden="true" />
             <span>Connect (H2_CONNECT_REQ)</span>
           </button>
 
@@ -282,16 +321,16 @@ export const ExtensionDebuggerPage: React.FC<ExtensionDebuggerPageProps> = ({
             type="button"
             onClick={handleCopyAllLogs}
             className="flex items-center gap-1 px-2.5 py-1 rounded bg-white dark:bg-zinc-800 hover:bg-slate-100 dark:hover:bg-zinc-700 text-slate-700 dark:text-zinc-300 border border-slate-300 dark:border-zinc-700 text-[11px] font-sans transition"
-            title="Copy full JSON debug log"
+            title="Copy full unmodified JSON debug log"
           >
             {isLogCopied ? (
               <>
-                <Check className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />
+                <Check className="w-3 h-3 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
                 <span className="text-emerald-600 dark:text-emerald-400">Copied</span>
               </>
             ) : (
               <>
-                <Copy className="w-3 h-3" />
+                <Copy className="w-3 h-3" aria-hidden="true" />
                 <span>Copy Log</span>
               </>
             )}
@@ -302,6 +341,7 @@ export const ExtensionDebuggerPage: React.FC<ExtensionDebuggerPageProps> = ({
             onClick={onClearLogs}
             className="p-1.5 hover:bg-slate-200 dark:hover:bg-zinc-800 text-slate-500 dark:text-zinc-400 hover:text-red-600 dark:hover:text-red-400 rounded transition"
             title="Clear debug stream"
+            aria-label="Clear debug stream"
           >
             <Trash2 className="w-3.5 h-3.5" />
           </button>
@@ -312,7 +352,7 @@ export const ExtensionDebuggerPage: React.FC<ExtensionDebuggerPageProps> = ({
             className="flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-800 hover:bg-slate-100 dark:hover:bg-zinc-700 text-slate-700 dark:text-zinc-200 text-[11px] font-sans font-medium transition ml-1"
             title="Close Extension Bridge Debugger tab (Esc)"
           >
-            <X className="w-3.5 h-3.5" />
+            <X className="w-3.5 h-3.5" aria-hidden="true" />
             <span>Close</span>
             <kbd className="text-[10px] font-mono text-slate-500 dark:text-zinc-400 bg-slate-100 dark:bg-zinc-900 px-1 rounded">
               Esc
@@ -320,6 +360,14 @@ export const ExtensionDebuggerPage: React.FC<ExtensionDebuggerPageProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Transient Clipboard Error Notice */}
+      {copyError && (
+        <div className="px-4 py-1.5 bg-red-50 dark:bg-red-950/60 border-b border-red-200 dark:border-red-500/40 text-red-700 dark:text-red-200 text-[11px] font-sans flex items-center gap-1.5 shrink-0">
+          <AlertCircle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+          <span>{copyError}</span>
+        </div>
+      )}
 
       {/* Target Destination & H2 Session Bar */}
       {showTargetDetails && (
@@ -333,7 +381,7 @@ export const ExtensionDebuggerPage: React.FC<ExtensionDebuggerPageProps> = ({
 
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 font-mono text-[10.5px]">
             <div className="p-2 rounded bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800">
-              <div className="text-slate-500 dark:text-zinc-500 text-[9.5px]">Protocol & Mode:</div>
+              <div className="text-slate-500 dark:text-zinc-500 text-[9.5px]">Protocol &amp; Mode:</div>
               <div className="text-emerald-700 dark:text-emerald-300 font-semibold">
                 H2_CLOUD_BRIDGE v{H2_PROTOCOL_VERSION} ({handshakeInfo?.sessionMode || 'unconnected'})
               </div>
@@ -352,14 +400,14 @@ export const ExtensionDebuggerPage: React.FC<ExtensionDebuggerPageProps> = ({
             </div>
 
             <div className="p-2 rounded bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800">
-              <div className="text-slate-500 dark:text-zinc-500 text-[9.5px]">Origin & Access Mode:</div>
+              <div className="text-slate-500 dark:text-zinc-500 text-[9.5px]">Origin &amp; Access Mode:</div>
               <div className="text-blue-700 dark:text-blue-300 truncate font-semibold">
                 {currentOrigin} ({handshakeInfo?.accessMode || 'readwrite'})
               </div>
             </div>
 
             <div className="p-2 rounded bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800">
-              <div className="text-slate-500 dark:text-zinc-500 text-[9.5px]">Scope & Drive Root:</div>
+              <div className="text-slate-500 dark:text-zinc-500 text-[9.5px]">Scope &amp; Drive Root:</div>
               <div className="text-emerald-700 dark:text-emerald-300 truncate font-semibold">
                 {handshakeInfo?.launchedScope
                   ? `${handshakeInfo.launchedScope.provider}:${handshakeInfo.launchedScope.rootName} (driveRoot: ${handshakeInfo.driveRootActive ? 'true' : 'false'})`
@@ -368,53 +416,43 @@ export const ExtensionDebuggerPage: React.FC<ExtensionDebuggerPageProps> = ({
             </div>
           </div>
 
-          {handshakeInfo?.drives && (
+          {driveBadges.length > 0 && (
             <div className="flex flex-wrap items-center gap-2 text-[10px] text-slate-600 dark:text-zinc-400 pt-0.5">
               <span>Drives:</span>
-              {Object.entries(handshakeInfo.drives).map(([drive, st]) => (
+              {driveBadges.map(badge => (
                 <span
-                  key={drive}
+                  key={badge.drive}
                   className={`px-1.5 py-0.5 rounded border ${
-                    st.connected
-                      ? st.visible
-                        ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-300 dark:border-emerald-500/30'
-                        : 'bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 border-blue-300 dark:border-blue-500/30'
-                      : 'bg-white dark:bg-zinc-900 text-slate-500 dark:text-zinc-500 border-slate-200 dark:border-zinc-800'
+                    badge.tone === 'emerald'
+                      ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-300 dark:border-emerald-500/30'
+                      : badge.tone === 'blue'
+                        ? 'bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 border-blue-300 dark:border-blue-500/30'
+                        : 'bg-white dark:bg-zinc-900 text-slate-500 dark:text-zinc-500 border-slate-200 dark:border-zinc-800'
                   }`}
                 >
-                  {drive}: {st.connected ? (st.visible ? 'connected' : 'connected (hidden)') : 'offline'}
+                  {badge.drive}: {badge.compactLabel}
                 </span>
               ))}
             </div>
           )}
 
-          {handshakeInfo?.capabilities && (
+          {capabilityBadges.length > 0 && (
             <div className="flex flex-wrap items-center gap-2 text-[10px] text-slate-600 dark:text-zinc-400">
               <span>Capabilities:</span>
-              {Object.entries(handshakeInfo.capabilities).map(([cap, rawVal]) => {
-                const isNum = typeof rawVal === 'number';
-                const formatted = isNum
-                  ? cap === 'maxPayloadBytes'
-                    ? formatFileSize(rawVal)
-                    : String(rawVal)
-                  : rawVal
-                  ? 'true'
-                  : 'false';
-                return (
-                  <span
-                    key={cap}
-                    className={`px-1.5 py-0.5 rounded border ${
-                      rawVal
-                        ? isNum
-                          ? 'bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 border-blue-300 dark:border-blue-500/30'
-                          : 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-300 dark:border-emerald-500/30'
+              {capabilityBadges.map(badge => (
+                <span
+                  key={badge.key}
+                  className={`px-1.5 py-0.5 rounded border ${
+                    badge.tone === 'blue'
+                      ? 'bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 border-blue-300 dark:border-blue-500/30'
+                      : badge.tone === 'emerald'
+                        ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-300 dark:border-emerald-500/30'
                         : 'bg-white dark:bg-zinc-900 text-slate-500 dark:text-zinc-500 border-slate-200 dark:border-zinc-800'
-                    }`}
-                  >
-                    {cap}: {formatted}
-                  </span>
-                );
-              })}
+                  }`}
+                >
+                  {badge.label}: {badge.displayValue}
+                </span>
+              ))}
             </div>
           )}
         </div>
@@ -433,59 +471,45 @@ export const ExtensionDebuggerPage: React.FC<ExtensionDebuggerPageProps> = ({
           filteredMessages.map(msg => {
             const isExpanded = Boolean(expandedIds[msg.id]);
             const isOutgoing = msg.direction === 'outgoing';
-            const isError =
-              msg.type.includes('ERROR') ||
-              msg.type.includes('FAILED') ||
-              msg.type.includes('REFUSED') ||
-              msg.type.includes('TIMEOUT') ||
-              msg.type.includes('PAYLOAD_TOO_LARGE') ||
-              msg.status === 'error' ||
-              msg.status === 'timeout';
-            const isPushEvent =
-              msg.type.includes('CHANGED_EVENT') ||
-              msg.type.includes('OBSERVE') ||
-              msg.type.includes('UNOBSERVE');
-            const isFileOp =
-              msg.type.includes('STAT_FILE') ||
-              msg.type.includes('READ_FILE') ||
-              msg.type.includes('SAVE_FILE') ||
-              msg.type.includes('DELETE_FILE') ||
-              msg.type.includes('CREATE_FOLDER') ||
-              msg.type.includes('DELETE_FOLDER') ||
-              msg.type.includes('MOVE_FILE') ||
-              msg.type.includes('MOVE_FOLDER') ||
-              msg.type.includes('TREE') ||
-              msg.type.includes('LIST_FOLDER');
+            const category = bridgeDiagnosticsPresenter.classifyMessage(msg);
             const info = msg.dispatchInfo;
 
             return (
               <div
                 key={msg.id}
                 className={`rounded border transition text-[11px] ${
-                  isError
+                  category === 'error'
                     ? 'bg-red-50/80 dark:bg-red-950/20 border-red-300 dark:border-red-500/40 hover:border-red-500 dark:hover:border-red-400'
-                    : isPushEvent
-                    ? 'bg-blue-50/70 dark:bg-blue-950/20 border-blue-200 dark:border-blue-500/30 hover:border-blue-400 dark:hover:border-blue-400/60'
-                    : isFileOp
-                    ? 'bg-emerald-50/60 dark:bg-emerald-950/20 border-emerald-200 dark:border-emerald-500/30 hover:border-emerald-400 dark:hover:border-emerald-400/60'
-                    : 'bg-slate-50 dark:bg-zinc-900/50 border-slate-200 dark:border-zinc-800 hover:border-slate-300 dark:hover:border-zinc-700'
+                    : category === 'push'
+                      ? 'bg-blue-50/70 dark:bg-blue-950/20 border-blue-200 dark:border-blue-500/30 hover:border-blue-400 dark:hover:border-blue-400/60'
+                      : category === 'fileOp'
+                        ? 'bg-emerald-50/60 dark:bg-emerald-950/20 border-emerald-200 dark:border-emerald-500/30 hover:border-emerald-400 dark:hover:border-emerald-400/60'
+                        : 'bg-slate-50 dark:bg-zinc-900/50 border-slate-200 dark:border-zinc-800 hover:border-slate-300 dark:hover:border-zinc-700'
                 }`}
               >
-                {/* Toggle expand/collapse only from the summary header row, never from the expanded JSON body */}
+                {/* Toggle expand/collapse via click or keyboard, preserving drag-to-copy selection */}
                 <div
+                  role="button"
+                  tabIndex={0}
+                  aria-expanded={isExpanded}
                   onClick={() => {
-                    // Preserve expansion if the user just dragged to highlight text for copying
                     const selectedText = window.getSelection()?.toString();
                     if (selectedText && selectedText.length > 0) return;
                     toggleExpand(msg.id);
                   }}
-                  className="flex items-center justify-between px-3 py-2 cursor-pointer select-auto"
+                  onKeyDown={e => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      toggleExpand(msg.id);
+                    }
+                  }}
+                  className="flex items-center justify-between px-3 py-2 cursor-pointer select-auto focus:outline-none focus:ring-2 focus:ring-inset focus:ring-blue-500/50 rounded"
                 >
                   <div className="flex items-center gap-2 truncate">
                     {isExpanded ? (
-                      <ChevronDown className="w-3.5 h-3.5 text-slate-500 dark:text-zinc-400 shrink-0" />
+                      <ChevronDown className="w-3.5 h-3.5 text-slate-500 dark:text-zinc-400 shrink-0" aria-hidden="true" />
                     ) : (
-                      <ChevronRight className="w-3.5 h-3.5 text-slate-500 dark:text-zinc-400 shrink-0" />
+                      <ChevronRight className="w-3.5 h-3.5 text-slate-500 dark:text-zinc-400 shrink-0" aria-hidden="true" />
                     )}
 
                     <span className="text-slate-500 dark:text-zinc-400 font-mono text-[10px] shrink-0">
@@ -497,16 +521,16 @@ export const ExtensionDebuggerPage: React.FC<ExtensionDebuggerPageProps> = ({
                         isOutgoing
                           ? 'bg-blue-50 dark:bg-blue-950 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-500/30'
                           : msg.direction === 'incoming'
-                          ? 'bg-emerald-50 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-500/30'
-                          : 'bg-red-50 dark:bg-red-950 text-red-700 dark:text-red-300 border border-red-200 dark:border-red-500/30'
+                            ? 'bg-emerald-50 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-500/30'
+                            : 'bg-red-50 dark:bg-red-950 text-red-700 dark:text-red-300 border border-red-200 dark:border-red-500/30'
                       }`}
                     >
                       {isOutgoing ? (
-                        <ArrowUpRight className="w-2.5 h-2.5" />
+                        <ArrowUpRight className="w-2.5 h-2.5" aria-hidden="true" />
                       ) : msg.direction === 'incoming' ? (
-                        <ArrowDownLeft className="w-2.5 h-2.5" />
+                        <ArrowDownLeft className="w-2.5 h-2.5" aria-hidden="true" />
                       ) : (
-                        <Info className="w-2.5 h-2.5" />
+                        <Info className="w-2.5 h-2.5" aria-hidden="true" />
                       )}
                       <span>
                         {isOutgoing ? 'Out' : msg.direction === 'incoming' ? 'In' : 'Event'}
@@ -515,13 +539,13 @@ export const ExtensionDebuggerPage: React.FC<ExtensionDebuggerPageProps> = ({
 
                     <span
                       className={`font-semibold font-mono truncate ${
-                        isError
+                        category === 'error'
                           ? 'text-red-700 dark:text-red-400'
-                          : isPushEvent
-                          ? 'text-blue-700 dark:text-blue-300'
-                          : isFileOp
-                          ? 'text-emerald-700 dark:text-emerald-300'
-                          : 'text-slate-900 dark:text-white'
+                          : category === 'push'
+                            ? 'text-blue-700 dark:text-blue-300'
+                            : category === 'fileOp'
+                              ? 'text-emerald-700 dark:text-emerald-300'
+                              : 'text-slate-900 dark:text-white'
                       }`}
                     >
                       {msg.type}
@@ -546,8 +570,8 @@ export const ExtensionDebuggerPage: React.FC<ExtensionDebuggerPageProps> = ({
                         msg.status === 'received'
                           ? 'bg-emerald-50 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-500/30'
                           : msg.status === 'error' || msg.status === 'timeout'
-                          ? 'bg-red-50 dark:bg-red-950 text-red-700 dark:text-red-400 border border-red-200 dark:border-red-500/30'
-                          : 'bg-blue-50 dark:bg-blue-950 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-500/30'
+                            ? 'bg-red-50 dark:bg-red-950 text-red-700 dark:text-red-400 border border-red-200 dark:border-red-500/30'
+                            : 'bg-blue-50 dark:bg-blue-950 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-500/30'
                       }`}
                     >
                       {msg.status || 'sent'}
@@ -557,7 +581,8 @@ export const ExtensionDebuggerPage: React.FC<ExtensionDebuggerPageProps> = ({
                       type="button"
                       onClick={e => handleCopyMessage(msg, e)}
                       className="p-1 hover:bg-slate-200 dark:hover:bg-zinc-800 rounded text-slate-500 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-white transition"
-                      title="Copy message JSON"
+                      title="Copy full message JSON"
+                      aria-label={`Copy JSON for ${msg.type}`}
                     >
                       {copiedId === msg.id ? (
                         <Check className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />
@@ -573,19 +598,27 @@ export const ExtensionDebuggerPage: React.FC<ExtensionDebuggerPageProps> = ({
                     {info && (
                       <div className="p-2.5 rounded bg-white dark:bg-zinc-950 border border-slate-200 dark:border-zinc-800 space-y-1">
                         <div className="text-emerald-700 dark:text-emerald-400 font-bold text-[10px] flex items-center gap-1.5 mb-1">
-                          <Globe className="w-3 h-3" />
-                          <span>Dispatch Target & Session Details:</span>
+                          <Globe className="w-3 h-3" aria-hidden="true" />
+                          <span>Dispatch Target &amp; Session Details:</span>
                         </div>
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1 text-[10px] text-slate-700 dark:text-zinc-300">
                           <div>
-                            Target URL: <span className="text-emerald-700 dark:text-emerald-300 font-bold">{info.url}</span>
+                            Target URL:{' '}
+                            <span className="text-emerald-700 dark:text-emerald-300 font-bold">
+                              {info.url}
+                            </span>
                           </div>
                           <div>
-                            Target Origin: <span className="text-slate-900 dark:text-white font-bold">{info.origin}</span>
+                            Target Origin:{' '}
+                            <span className="text-slate-900 dark:text-white font-bold">
+                              {info.origin}
+                            </span>
                           </div>
                           <div>
                             postMessage Target:{' '}
-                            <span className="text-blue-700 dark:text-blue-300 font-bold">{info.postMessageTarget}</span>
+                            <span className="text-blue-700 dark:text-blue-300 font-bold">
+                              {info.postMessageTarget}
+                            </span>
                           </div>
                           <div>
                             Session ID:{' '}
@@ -602,7 +635,7 @@ export const ExtensionDebuggerPage: React.FC<ExtensionDebuggerPageProps> = ({
                         Message Envelope:
                       </div>
                       <pre className="p-2.5 rounded bg-white dark:bg-zinc-950 border border-slate-200 dark:border-zinc-800 text-emerald-700 dark:text-emerald-300 overflow-x-auto whitespace-pre-wrap leading-relaxed">
-                        <code>{JSON.stringify(msg.payload, null, 2)}</code>
+                        <code>{bridgeDiagnosticsPresenter.formatPayloadPreview(msg.payload)}</code>
                       </pre>
                     </div>
                   </div>
@@ -623,7 +656,8 @@ export const ExtensionDebuggerPage: React.FC<ExtensionDebuggerPageProps> = ({
         </div>
         <div className="flex items-center gap-2">
           <span>
-            Active Origin: <strong className="text-slate-900 dark:text-zinc-200">{currentOrigin}</strong>
+            Active Origin:{' '}
+            <strong className="text-slate-900 dark:text-zinc-200">{currentOrigin}</strong>
           </span>
         </div>
       </div>

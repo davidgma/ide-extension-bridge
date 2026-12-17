@@ -1,18 +1,20 @@
 /**
  * Main Application Entry & Workspace Orchestrator for FreshFood Rocks - Monarch IDE.
- * Coordinates file state, open editor tabs, Monaco editor preferences, and
- * Clockie H2 Bridge Protocol v1.6 (H2_CLOUD_BRIDGE) communication:
- * - Zero-URL session binding via per-tab window.sessionStorage
- * - Strict v1.6 H2_CONNECT_REQ/RES startup (prerender-safe, MV3 session persistence, SESSION_EXPIRED recovery)
- * - Depth-limited multi-drive & driveRoot switching + lazy folder expansion
- * - Lightweight stat, lazy/concurrent text & binary Base64 reads (32 MB guard)
- * - Optimistic concurrency via normalized revision / expectedRevision with inline conflict resolution
- * - Real-time file & folder observation (H2_OBSERVE_FILE/FOLDER, H2_FILE_CHANGED_EVENT/H2_FOLDER_CHANGED_EVENT)
+ *
+ * Thin top-level React coordinator connecting:
+ * - Clockie H2 Bridge Protocol v1.6 (`useExtensionBridge` / `H2SessionController`)
+ * - Pure workspace file & tree transitions (`workspaceFileController`)
+ * - Bounded tab undo-close history & sequential Save-As close queue (`TabHistoryManager`)
+ * - Command Palette & shortcut dispatch registry (`commandRegistryBuilder`)
+ * - Capture-phase global shortcuts & two-key chord engine (`useGlobalShortcuts`)
+ * - Leak-free sidebar resizing (`useSidebarResize`), dynamic favicon (`useDynamicFavicon`),
+ *   and persisted preferences (`useIdeSettings`)
+ * - Declarative chrome, views, banner (`WorkspaceConnectionBanner`), and modals (`WorkspaceModalsHost`)
  *
  * Official Documentation:
  * - React: https://react.dev/reference/react
- * - Window.postMessage: https://developer.mozilla.org/en-US/docs/Web/API/Window/postMessage
- * - Window.sessionStorage: https://developer.mozilla.org/en-US/docs/Web/API/Window/sessionStorage
+ * - Window beforeunload event: https://developer.mozilla.org/en-US/docs/Web/API/Window/beforeunload_event
+ * - FileReader API: https://developer.mozilla.org/en-US/docs/Web/API/FileReader
  */
 
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
@@ -28,18 +30,9 @@ import {
   SYSTEM_SHORTCUTS_TAB_ID,
   CUSTOM_SHORTCUTS_TAB_ID,
 } from './types/ide';
+import { fileSystemService } from './services/FileSystemService';
 import {
-  INITIAL_CLOUD_FILES,
-  inferMimeType,
-  isImageFile,
-  isVideoFile,
-  isPdfFile,
-  isAudioFile,
-  isMarkdownFile,
-  isKnownBinaryExtension,
-  base64ToBlob,
-} from './utils/fileSystem';
-import {
+  H2_DEFAULT_MAX_PAYLOAD_BYTES,
   H2SaveFileRes,
   H2DeleteFileRes,
   H2CreateFolderRes,
@@ -48,14 +41,13 @@ import {
   H2MoveFolderRes,
   H2FileChangedEvent,
   H2FolderChangedEvent,
-} from './utils/h2BridgeClient';
-import {
-  buildActiveDispatchTable,
-  formatKeyEventStep,
-  getEffectivePrimaryShortcut,
-  matchesChordSecondStep,
-  ShortcutCommandId,
-} from './utils/shortcuts';
+  H2StatFileRes,
+} from './services/H2BridgeClient';
+import { ShortcutCommandId } from './data/shortcutCommands';
+import { shortcutEngine } from './core/ShortcutEngine';
+import { workspaceFileController, FileReadMatchMeta } from './core/WorkspaceFileController';
+import { TabHistoryManager } from './core/TabHistoryManager';
+import { commandRegistryBuilder, CommandRegistryContext } from './core/CommandRegistryBuilder';
 import {
   useExtensionBridge,
   H2MoveErrorInfo,
@@ -63,6 +55,8 @@ import {
 } from './hooks/useExtensionBridge';
 import { useDynamicFavicon } from './hooks/useDynamicFavicon';
 import { useIdeSettings } from './hooks/useIdeSettings';
+import { useGlobalShortcuts } from './hooks/useGlobalShortcuts';
+import { useSidebarResize } from './hooks/useSidebarResize';
 import { MenuBar, EditorMenuAction, TopMenuKey } from './components/MenuBar';
 import {
   Sidebar,
@@ -77,35 +71,32 @@ import { ExtensionDebuggerPage } from './components/ExtensionDebuggerPage';
 import { PreferencesPage } from './components/PreferencesPage';
 import { ShortcutsPage } from './components/ShortcutsPage';
 import { StatusBar } from './components/StatusBar';
-import { CommandPaletteModal, IdeCommand } from './components/CommandPaletteModal';
-import { SearchWorkspaceModal } from './components/SearchWorkspaceModal';
-import { ShortcutsModal } from './components/ShortcutsModal';
-import { AboutModal } from './components/AboutModal';
-import { PreferencesExportModal } from './components/PreferencesExportModal';
-import { PreferencesImportModal } from './components/PreferencesImportModal';
-import { SaveAsModal, SaveAsConfirmParams } from './components/SaveAsModal';
-import { OpenCloudFileModal, OpenCloudFileSelection } from './components/OpenCloudFileModal';
-import { UnsavedChangesModal, PendingTabCloseRequest } from './components/UnsavedChangesModal';
-import { AlertTriangle, X } from 'lucide-react';
+import { WorkspaceConnectionBanner } from './components/WorkspaceConnectionBanner';
+import { WorkspaceModalsHost } from './components/WorkspaceModalsHost';
+import { SaveAsConfirmParams } from './components/SaveAsModal';
+import { OpenCloudFileSelection } from './components/OpenCloudFileModal';
+import { PendingTabCloseRequest } from './components/UnsavedChangesModal';
 
-interface ClosedTabSnapshot {
-  tab: OpenTab;
-  fileSnapshot?: CloudFile;
-  originalIndex: number;
-}
+const VIRTUAL_TAB_IDS: ReadonlySet<string> = new Set([
+  BRIDGE_STATUS_TAB_ID,
+  BRIDGE_DEBUGGER_TAB_ID,
+  PREFERENCES_TAB_ID,
+  SYSTEM_SHORTCUTS_TAB_ID,
+  CUSTOM_SHORTCUTS_TAB_ID,
+]);
 
 export default function App() {
-  // State: Workspace files & cloud provider metadata (start empty to avoid flashing demo tabs before Clockie H2 responds)
+  // Workspace files & active cloud provider metadata
   const [files, setFiles] = useState<CloudFile[]>([]);
   const [cloudProvider, setCloudProvider] = useState<CloudProvider>('Standalone');
   const [selectedDrive, setSelectedDrive] = useState<CloudProvider | undefined>(undefined);
   const [workspaceName, setWorkspaceName] = useState('Cloud Workspace');
 
-  // State: Open tabs
+  // Open editor & virtual utility tabs
   const [openTabs, setOpenTabs] = useState<OpenTab[]>([]);
   const [activeTabId, setActiveTabId] = useState<string | null>(null);
 
-  // State: Persisted IDE preferences & Light/Dark theme (stored in localStorage)
+  // Persisted IDE preferences & Light/Dark theme
   const {
     settings,
     setColorMode,
@@ -119,18 +110,24 @@ export default function App() {
   const minimap = settings.minimap;
   const isSidebarOpen = settings.sidebarOpen;
 
-  // State: Resizable sidebar drag status, folder expand/collapse trigger & active Explorer folder
-  const [isResizingSidebar, setIsResizingSidebar] = useState(false);
-  const [folderActionSignal, setFolderActionSignal] = useState<SidebarFolderActionSignal | null>(null);
+  // Sidebar navigation & conflict signals
+  const [folderActionSignal, setFolderActionSignal] = useState<SidebarFolderActionSignal | null>(
+    null
+  );
   const [selectedFolder, setSelectedFolder] = useState<SelectedExplorerFolder | null>(null);
   const [navigateToFolderSignal, setNavigateToFolderSignal] =
     useState<SidebarNavigateFolderSignal | null>(null);
+  const [moveConflict, setMoveConflict] = useState<SidebarMoveConflict | null>(null);
 
-  // State: Cursor telemetry
+  // Editor cursor telemetry & focus trigger
   const [cursorPos, setCursorPos] = useState({ line: 1, col: 1 });
   const [selectionLength, setSelectionLength] = useState(0);
+  const [editorFocusSignal, setEditorFocusSignal] = useState<{
+    fileId: string;
+    nonce: number;
+  } | null>(null);
 
-  // State: Modals & Unified Command Palette / Quick Open
+  // Modal & menu visibility state
   const [isPaletteOpen, setIsPaletteOpen] = useState(false);
   const [paletteInitialMode, setPaletteInitialMode] = useState<'files' | 'commands'>('files');
   const [isOpenFileModalOpen, setIsOpenFileModalOpen] = useState(false);
@@ -140,118 +137,108 @@ export default function App() {
   const [isExportPrefsOpen, setIsExportPrefsOpen] = useState(false);
   const [isImportPrefsOpen, setIsImportPrefsOpen] = useState(false);
   const [saveAsTargetFileId, setSaveAsTargetFileId] = useState<string | null>(null);
-  const [pendingCloseRequest, setPendingCloseRequest] = useState<PendingTabCloseRequest | null>(null);
-  const [editorFocusSignal, setEditorFocusSignal] = useState<{ fileId: string; nonce: number } | null>(null);
+  const [pendingCloseRequest, setPendingCloseRequest] = useState<PendingTabCloseRequest | null>(
+    null
+  );
   const [statusNotification, setStatusNotification] = useState<string | null>(null);
-  const [moveConflict, setMoveConflict] = useState<SidebarMoveConflict | null>(null);
   const [closedTabsCount, setClosedTabsCount] = useState(0);
   const [isRecordingShortcut, setIsRecordingShortcut] = useState(false);
   const [openTopMenu, setOpenTopMenu] = useState<TopMenuKey | null>(null);
-  const [pendingChord, setPendingChord] = useState<{ prefix: string; nextKeys: string[] } | null>(
-    null
-  );
+
+  // Synchronized refs to keep callbacks referentially stable while typing in Monaco
+  const filesRef = useRef<CloudFile[]>(files);
+  const openTabsRef = useRef<OpenTab[]>(openTabs);
+  const activeTabIdRef = useRef<string | null>(activeTabId);
+  const selectedDriveRef = useRef<CloudProvider | undefined>(selectedDrive);
+  const cloudProviderRef = useRef<CloudProvider>(cloudProvider);
+  const knownBridgeDrivesRef = useRef<string[]>(settings.knownBridgeDrives);
+  const settingsRef = useRef(settings);
 
   const readCloudFileRef = useRef<((file: CloudFile) => Promise<void>) | null>(null);
   const statCloudFileRef = useRef<
-    ((params: {
-      provider?: CloudProvider;
-      driveRoot?: boolean;
-      relativePath: string;
-      fileId?: string;
-    }) => Promise<any>) | null
+    | ((params: {
+        provider?: CloudProvider;
+        driveRoot?: boolean;
+        relativePath: string;
+        fileId?: string;
+      }) => Promise<H2StatFileRes | null>)
+    | null
   >(null);
-  const filesRef = useRef<CloudFile[]>(files);
-  const openTabsRef = useRef<OpenTab[]>(openTabs);
-  const knownBridgeDrivesRef = useRef<string[]>(settings.knownBridgeDrives);
-  const settingsRef = useRef(settings);
   const handleNewFileRef = useRef<(kind?: 'txt' | 'md') => void>(() => {});
-  const pendingShortcutTargetRef = useRef<{ provider: CloudProvider; folderPath: string } | null>(null);
+  const pendingShortcutTargetRef = useRef<{ provider: CloudProvider; folderPath: string } | null>(
+    null
+  );
   const untitledCounterRef = useRef<number>(1);
   const latestContentByIdRef = useRef<Record<string, string>>({});
-  const pendingSaveThenCloseIdsRef = useRef<Set<string>>(new Set());
-  const closedTabsStackRef = useRef<ClosedTabSnapshot[][]>([]);
+  const tabHistoryRef = useRef<TabHistoryManager>(new TabHistoryManager(20));
+  const lastCompletedSaveAsIdRef = useRef<string | null>(null);
   const editorActionsRef = useRef<EditorActionHandle | null>(null);
-  const openTopMenuRef = useRef<TopMenuKey | null>(null);
-  const pendingChordRef = useRef<{ prefix: string; nextKeys: string[] } | null>(null);
-  const chordTimerRef = useRef<number | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
-    filesRef.current = files;
-  }, [files]);
+    selectedDriveRef.current = selectedDrive;
+  }, [selectedDrive]);
 
   useEffect(() => {
-    openTabsRef.current = openTabs;
-  }, [openTabs]);
-
-  useEffect(() => {
-    openTopMenuRef.current = openTopMenu;
-  }, [openTopMenu]);
+    cloudProviderRef.current = cloudProvider;
+  }, [cloudProvider]);
 
   useEffect(() => {
     knownBridgeDrivesRef.current = settings.knownBridgeDrives;
     settingsRef.current = settings;
   }, [settings]);
 
-  // Status toast helper
-  const notify = useCallback((msg: string) => {
-    setStatusNotification(msg);
-    setTimeout(() => {
-      setStatusNotification(current => (current === msg ? null : current));
-    }, 3500);
+  // Synchronous state-and-ref committers prevent stale closures and React 19 updater races
+  const commitFiles = useCallback((updater: (prev: CloudFile[]) => CloudFile[]): CloudFile[] => {
+    const next = updater(filesRef.current);
+    filesRef.current = next;
+    setFiles(next);
+    return next;
   }, []);
 
-  // Generate a non-colliding rename suggestion when a move/rename target already exists
-  const buildUniqueSuggestion = useCallback(
-    (targetPath: string, itemType: 'file' | 'folder', provider: CloudProvider) => {
-      const cleanTarget = targetPath.replace(/^\/+|\/+$/g, '');
-      const lastSlash = cleanTarget.lastIndexOf('/');
-      const parentDir = lastSlash >= 0 ? cleanTarget.slice(0, lastSlash) : '';
-      const baseName = lastSlash >= 0 ? cleanTarget.slice(lastSlash + 1) : cleanTarget;
+  const commitOpenTabs = useCallback((updater: (prev: OpenTab[]) => OpenTab[]): OpenTab[] => {
+    const next = updater(openTabsRef.current);
+    openTabsRef.current = next;
+    setOpenTabs(next);
+    return next;
+  }, []);
 
-      let stem = baseName;
-      let ext = '';
-      if (itemType === 'file') {
-        const dotIdx = baseName.lastIndexOf('.');
-        if (dotIdx > 0) {
-          stem = baseName.slice(0, dotIdx);
-          ext = baseName.slice(dotIdx);
-        }
-      }
-
-      const existingPaths = new Set(
-        filesRef.current
-          .filter(f => !provider || f.cloudProvider === provider)
-          .map(f => f.path)
-      );
-
-      let suffix = '-copy';
-      let attempt = 1;
-      while (attempt < 50) {
-        const candidateName = `${stem}${suffix}${ext}`;
-        const candidatePath = parentDir ? `${parentDir}/${candidateName}` : candidateName;
-        if (!existingPaths.has(candidatePath)) {
-          return candidatePath;
-        }
-        attempt += 1;
-        suffix = `-copy-${attempt}`;
-      }
-      return parentDir ? `${parentDir}/${stem}-${Date.now()}${ext}` : `${stem}-${Date.now()}${ext}`;
+  const commitActiveTabId = useCallback(
+    (nextOrUpdater: string | null | ((curr: string | null) => string | null)) => {
+      const next =
+        typeof nextOrUpdater === 'function'
+          ? nextOrUpdater(activeTabIdRef.current)
+          : nextOrUpdater;
+      activeTabIdRef.current = next;
+      setActiveTabId(next);
     },
     []
   );
 
-  // Synchronize local workspace tree & open tabs after a move/rename (including folder subtrees).
-  // Never silently closes open tabs if a move overwrites an open target file or folder.
+  // Leak-free status toast helper: clears any pending timer on re-notify and unmount
+  const notify = useCallback((msg: string) => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    setStatusNotification(msg);
+    toastTimerRef.current = window.setTimeout(() => {
+      toastTimerRef.current = null;
+      setStatusNotification(null);
+    }, 3500);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  // Synchronize local workspace tree & open tabs after a move/rename via WorkspaceFileController
   const applyLocalMove = useCallback(
-    ({
-      itemType,
-      provider,
-      oldPath,
-      newPath,
-      updatedId,
-      updatedParentId,
-      updatedRevision,
-    }: {
+    (params: {
       itemType: 'file' | 'folder';
       provider: CloudProvider;
       oldPath: string;
@@ -260,183 +247,19 @@ export default function App() {
       updatedParentId?: string;
       updatedRevision?: string;
     }) => {
-      const cleanOld = oldPath.replace(/^\/+|\/+$/g, '');
-      const cleanNew = newPath.replace(/^\/+|\/+$/g, '');
-      if (!cleanOld || !cleanNew) return;
-
-      const newLastSlash = cleanNew.lastIndexOf('/');
-      const newName = newLastSlash >= 0 ? cleanNew.slice(newLastSlash + 1) : cleanNew;
-      const newParentPath = newLastSlash >= 0 ? cleanNew.slice(0, newLastSlash) : '';
-
-      const openFileIds = new Set(
-        openTabsRef.current
-          .filter(t => !t.kind || t.kind === 'file')
-          .map(t => t.fileId)
+      const result = workspaceFileController.applyLocalMove(
+        filesRef.current,
+        openTabsRef.current,
+        params
       );
+      Object.assign(latestContentByIdRef.current, result.adoptedContentById);
+      filesRef.current = result.nextFiles;
+      setFiles(result.nextFiles);
 
-      const prevFiles = filesRef.current;
-      const matchesProvider = (item: CloudFile) =>
-        !provider || !item.cloudProvider || item.cloudProvider === provider;
-
-      const sourceFile =
-        itemType === 'file'
-          ? prevFiles.find(
-              item =>
-                !item.isDirectory &&
-                !item.hiddenFromExplorer &&
-                matchesProvider(item) &&
-                item.path === cleanOld
-            )
-          : undefined;
-      const displacedFile =
-        itemType === 'file'
-          ? prevFiles.find(
-              item =>
-                !item.isDirectory &&
-                !item.hiddenFromExplorer &&
-                matchesProvider(item) &&
-                item.path === cleanNew
-            )
-          : undefined;
-
-      // If an un-open source file overwrites an open target tab, re-point the open tab in place
-      // to the moved file and reload its content rather than closing the user's tab.
-      const shouldRepointDisplacedTab = Boolean(
-        itemType === 'file' &&
-          displacedFile &&
-          openFileIds.has(displacedFile.id) &&
-          (!sourceFile || !openFileIds.has(sourceFile.id))
-      );
-
-      let fileToReloadAfterRepoint: CloudFile | null = null;
-      const updatedTabPathsById = new Map<string, { path: string; title?: string; isDirty?: boolean }>();
-
-      const nextFiles: CloudFile[] = [];
-      for (const item of prevFiles) {
-        if (!matchesProvider(item) || item.hiddenFromExplorer) {
-          nextFiles.push(item);
-          continue;
-        }
-
-        if (itemType === 'file') {
-          if (shouldRepointDisplacedTab && displacedFile) {
-            if (sourceFile && item.id === sourceFile.id) {
-              // Absorbed into the displaced tab's file entry below
-              continue;
-            }
-            if (item.id === displacedFile.id) {
-              const adoptedContent = sourceFile?.contentLoaded ? sourceFile.content : item.content;
-              const needsRemoteReload = !sourceFile?.contentLoaded;
-              const repointed: CloudFile = {
-                ...item,
-                path: cleanNew,
-                name: newName,
-                parentRelativePath: newParentPath,
-                cloudFileId: updatedId ?? sourceFile?.cloudFileId ?? item.cloudFileId,
-                parentId: updatedParentId ?? sourceFile?.parentId ?? item.parentId,
-                revision: updatedRevision ?? sourceFile?.revision,
-                content: needsRemoteReload ? '' : adoptedContent,
-                contentLoaded: !needsRemoteReload,
-                isLoadingContent: needsRemoteReload,
-                loadError: undefined,
-                externalChange: null,
-                externalVersion: (item.externalVersion ?? 0) + 1,
-                hiddenFromExplorer: false,
-                isDirty: false,
-                lastModified: new Date().toLocaleTimeString(),
-              };
-              if (!needsRemoteReload) {
-                latestContentByIdRef.current[repointed.id] = adoptedContent;
-              } else {
-                fileToReloadAfterRepoint = repointed;
-              }
-              updatedTabPathsById.set(repointed.id, { path: cleanNew, title: newName, isDirty: false });
-              nextFiles.push(repointed);
-              continue;
-            }
-          }
-
-          if (!item.isDirectory && item.path === cleanOld) {
-            updatedTabPathsById.set(item.id, { path: cleanNew, title: newName });
-            nextFiles.push({
-              ...item,
-              path: cleanNew,
-              name: newName,
-              parentRelativePath: newParentPath,
-              cloudFileId: updatedId ?? item.cloudFileId,
-              parentId: updatedParentId ?? item.parentId,
-              revision: updatedRevision ?? item.revision,
-              lastModified: new Date().toLocaleTimeString(),
-            });
-          } else if (!item.isDirectory && item.path === cleanNew) {
-            // Source file is also open in another tab: keep displaced open tab with inline notice
-            if (openFileIds.has(item.id)) {
-              nextFiles.push({
-                ...item,
-                hiddenFromExplorer: true,
-                externalChange: {
-                  eventType: 'deleted',
-                  message:
-                    'This file was overwritten by a moved file. You can Save As a copy or close this tab.',
-                },
-              });
-            }
-          } else {
-            nextFiles.push(item);
-          }
-        } else {
-          if (item.isDirectory && item.path === cleanOld) {
-            nextFiles.push({
-              ...item,
-              id: `dir-${item.cloudProvider}-${cleanNew}`,
-              path: cleanNew,
-              name: newName,
-              parentRelativePath: newParentPath,
-              folderId: updatedId ?? item.folderId,
-              parentId: updatedParentId ?? item.parentId,
-              lastModified: new Date().toLocaleTimeString(),
-            });
-          } else if (item.path.startsWith(`${cleanOld}/`)) {
-            const suffix = item.path.slice(cleanOld.length + 1);
-            const updatedPath = `${cleanNew}/${suffix}`;
-            const updatedParent = updatedPath.includes('/')
-              ? updatedPath.slice(0, updatedPath.lastIndexOf('/'))
-              : '';
-            if (!item.isDirectory) {
-              updatedTabPathsById.set(item.id, { path: updatedPath });
-            }
-            nextFiles.push({
-              ...item,
-              path: updatedPath,
-              parentRelativePath: updatedParent,
-            });
-          } else if (item.path === cleanNew || item.path.startsWith(`${cleanNew}/`)) {
-            // Keep any open file tabs inside an overwritten folder open with a clear banner
-            if (!item.isDirectory && openFileIds.has(item.id)) {
-              nextFiles.push({
-                ...item,
-                hiddenFromExplorer: true,
-                externalChange: {
-                  eventType: 'deleted',
-                  message:
-                    'This file was overwritten by a moved folder. You can Save As a copy or close this tab.',
-                },
-              });
-            }
-          } else {
-            nextFiles.push(item);
-          }
-        }
-      }
-
-      filesRef.current = nextFiles;
-      setFiles(nextFiles);
-
-      // Update paths/titles on moved tabs without closing any open tabs
-      if (updatedTabPathsById.size > 0) {
-        setOpenTabs(prevTabs =>
+      if (result.updatedTabPathsById.size > 0) {
+        commitOpenTabs(prevTabs =>
           prevTabs.map(t => {
-            const patch = updatedTabPathsById.get(t.fileId);
+            const patch = result.updatedTabPathsById.get(t.fileId);
             if (!patch) return t;
             return {
               ...t,
@@ -448,14 +271,14 @@ export default function App() {
         );
       }
 
-      if (fileToReloadAfterRepoint) {
-        readCloudFileRef.current?.(fileToReloadAfterRepoint);
+      if (result.fileToReloadAfterRepoint) {
+        void readCloudFileRef.current?.(result.fileToReloadAfterRepoint);
       }
     },
-    []
+    [commitOpenTabs]
   );
 
-  // Merge newly discovered drive keys from Clockie H2 into localStorage cache without redundant writes
+  // Merge newly discovered drive keys from Clockie H2 into localStorage cache
   const handleDrivesDiscovered = useCallback(
     (driveKeys: string[]) => {
       const cleaned = driveKeys.map(k => k.trim()).filter(k => Boolean(k) && k !== 'all');
@@ -509,142 +332,60 @@ export default function App() {
     onMonarchShortcutLaunched: ({ provider }) => {
       handleNewFileRef.current();
       setSelectedDrive(provider);
-      const rawTarget = settingsRef.current.monarchShortcutFolder || '';
-      const cleanTarget = rawTarget.trim().replace(/^\/+|\/+$/g, '');
+      const cleanTarget = fileSystemService.normalizeRelativePath(
+        settingsRef.current.monarchShortcutFolder || ''
+      );
       setSelectedFolder({ provider, path: cleanTarget, folderId: undefined });
       pendingShortcutTargetRef.current = { provider, folderPath: cleanTarget };
     },
     onWorkspaceTreeLoaded: (incomingItems, provider, rootName, primaryRelativePath) => {
       setMoveConflict(null);
-      const primaryFile = primaryRelativePath
-        ? incomingItems.find(item => !item.isDirectory && item.path === primaryRelativePath)
-        : undefined;
-
-      const hydratedList = primaryFile
-        ? incomingItems.map(item =>
-            item.id === primaryFile.id
-              ? { ...item, isLoadingContent: true, loadError: undefined }
-              : item
-          )
-        : incomingItems;
-
-      // Preserve ALL currently open tabs (clean, dirty, and untitled) across drive switches,
-      // tree refreshes, and Return to Launched Scope so switching Explorer drives never closes tabs.
-      const prevFiles = filesRef.current;
-      const openFileIds = new Set(
-        openTabsRef.current
-          .filter(t => !t.kind || t.kind === 'file')
-          .map(t => t.fileId)
-      );
-      const preservedCandidates = prevFiles.filter(
-        f => !f.isDirectory && (openFileIds.has(f.id) || f.isUntitled || f.isDirty)
+      const reconciled = workspaceFileController.reconcileWorkspaceTree(
+        filesRef.current,
+        openTabsRef.current,
+        incomingItems,
+        primaryRelativePath
       );
 
-      const matchedPrevIds = new Set<string>();
-      const relinkedTabMeta = new Map<string, { path: string; title: string }>();
-      let resolvedPrimaryFile: CloudFile | undefined = primaryFile;
-
-      const matchesIncomingFile = (prevFile: CloudFile, incoming: CloudFile): boolean => {
-        if (prevFile.isUntitled) return false;
-        const sameProvider =
-          !prevFile.cloudProvider ||
-          !incoming.cloudProvider ||
-          prevFile.cloudProvider === incoming.cloudProvider;
-        if (!sameProvider) return false;
-        // Prefer stable cloudFileId match across driveRoot <-> launchedScope switches
-        if (prevFile.cloudFileId && incoming.cloudFileId) {
-          return prevFile.cloudFileId === incoming.cloudFileId;
-        }
-        // Fallback to path + driveRoot match when cloudFileId is unavailable
-        return (
-          prevFile.path === incoming.path &&
-          Boolean(prevFile.driveRoot) === Boolean(incoming.driveRoot)
-        );
-      };
-
-      const mergedIncoming = hydratedList.map(item => {
-        if (item.isDirectory) return item;
-        const prevMatch = preservedCandidates.find(
-          prevFile => !matchedPrevIds.has(prevFile.id) && matchesIncomingFile(prevFile, item)
-        );
-        if (!prevMatch) return item;
-
-        matchedPrevIds.add(prevMatch.id);
-        relinkedTabMeta.set(prevMatch.id, { path: item.path, title: item.name });
-
-        const keepExistingContent = Boolean(prevMatch.contentLoaded || prevMatch.isDirty);
-        const mergedRecord: CloudFile = {
-          ...item,
-          // Keep the existing client-side id so open tabs and Monaco editor models never remount
-          id: prevMatch.id,
-          hiddenFromExplorer: false,
-          content: keepExistingContent ? prevMatch.content : item.content,
-          contentLoaded: keepExistingContent ? true : item.contentLoaded,
-          isLoadingContent: keepExistingContent ? false : item.isLoadingContent,
-          isDirty: Boolean(prevMatch.isDirty),
-          externalVersion: prevMatch.externalVersion,
-          externalChange: prevMatch.externalChange,
-          binaryUrl: keepExistingContent ? prevMatch.binaryUrl : item.binaryUrl,
-          isBinary: prevMatch.isBinary ?? item.isBinary,
-        };
-
-        if (primaryFile && item.id === primaryFile.id) {
-          resolvedPrimaryFile = mergedRecord;
-        }
-        return mergedRecord;
-      });
-
-      // Keep any open, dirty, or untitled files not in this Explorer tree detached (hiddenFromExplorer)
-      // so their tabs stay fully functional without appearing in another drive's tree.
-      const detachedPreserved = preservedCandidates
-        .filter(prevFile => !matchedPrevIds.has(prevFile.id))
-        .map(prevFile =>
-          prevFile.isUntitled ? prevFile : { ...prevFile, hiddenFromExplorer: true }
-        );
-
-      const nextFiles = [...mergedIncoming, ...detachedPreserved];
-      filesRef.current = nextFiles;
-      setFiles(nextFiles);
+      filesRef.current = reconciled.nextFiles;
+      setFiles(reconciled.nextFiles);
       setCloudProvider(provider);
       setSelectedDrive(provider);
       setWorkspaceName(rootName || 'Cloud Workspace');
 
-      setOpenTabs(prevTabs => {
-        // Keep EVERY existing tab open; only refresh path/title for re-linked files
+      const resolvedPrimary = reconciled.resolvedPrimaryFile;
+      commitOpenTabs(prevTabs => {
         const updatedTabs = prevTabs.map(t => {
-          const meta = relinkedTabMeta.get(t.fileId);
+          const meta = reconciled.relinkedTabMeta.get(t.fileId);
           return meta ? { ...t, path: meta.path, title: meta.title } : t;
         });
 
-        if (resolvedPrimaryFile) {
-          const alreadyOpen = updatedTabs.some(t => t.fileId === resolvedPrimaryFile!.id);
-          return alreadyOpen
-            ? updatedTabs
-            : [
-                ...updatedTabs,
-                {
-                  fileId: resolvedPrimaryFile.id,
-                  path: resolvedPrimaryFile.path,
-                  title: resolvedPrimaryFile.name,
-                  previewMode: 'split',
-                },
-              ];
+        if (resolvedPrimary && !updatedTabs.some(t => t.fileId === resolvedPrimary.id)) {
+          return [
+            ...updatedTabs,
+            {
+              fileId: resolvedPrimary.id,
+              path: resolvedPrimary.path,
+              title: resolvedPrimary.name,
+              previewMode: 'split',
+            },
+          ];
         }
         return updatedTabs;
       });
 
-      if (resolvedPrimaryFile) {
-        setActiveTabId(resolvedPrimaryFile.id);
-        if (!resolvedPrimaryFile.contentLoaded && !resolvedPrimaryFile.isDirty) {
-          readCloudFileRef.current?.(resolvedPrimaryFile);
+      if (resolvedPrimary) {
+        commitActiveTabId(resolvedPrimary.id);
+        if (!resolvedPrimary.contentLoaded && !resolvedPrimary.isDirty) {
+          void readCloudFileRef.current?.(resolvedPrimary);
         }
       }
 
-      // If triggered by the custom "Monarch IDE" pcloud shortcut, highlight & expand the configured folder
+      // Highlight & expand configured shortcut folder, primary file's parent, or launched folder
       const shortcutTarget = pendingShortcutTargetRef.current;
       if (shortcutTarget && (!provider || provider === shortcutTarget.provider)) {
         pendingShortcutTargetRef.current = null;
-        const desiredPath = shortcutTarget.folderPath.trim().replace(/^\/+|\/+$/g, '');
+        const desiredPath = fileSystemService.normalizeRelativePath(shortcutTarget.folderPath);
         if (desiredPath) {
           const matchedDir =
             incomingItems.find(
@@ -680,23 +421,25 @@ export default function App() {
         } else {
           setSelectedFolder({ provider, path: '', folderId: undefined });
         }
-      } else if (primaryFile) {
-        const parentPath = (primaryFile.parentRelativePath || '').replace(/^\/+|\/+$/g, '');
+      } else if (resolvedPrimary) {
+        const parentPath = fileSystemService.normalizeRelativePath(
+          resolvedPrimary.parentRelativePath || ''
+        );
         const parentDir = parentPath
           ? incomingItems.find(
               d =>
                 d.isDirectory &&
                 d.path === parentPath &&
-                (!primaryFile.cloudProvider || d.cloudProvider === primaryFile.cloudProvider)
+                (!resolvedPrimary.cloudProvider || d.cloudProvider === resolvedPrimary.cloudProvider)
             )
           : undefined;
         setSelectedFolder({
-          provider: primaryFile.cloudProvider || provider,
+          provider: resolvedPrimary.cloudProvider || provider,
           path: parentPath,
-          folderId: parentDir?.folderId ?? primaryFile.parentId,
+          folderId: parentDir?.folderId ?? resolvedPrimary.parentId,
         });
       } else if (primaryRelativePath) {
-        const cleanPrimary = primaryRelativePath.replace(/^\/+|\/+$/g, '');
+        const cleanPrimary = fileSystemService.normalizeRelativePath(primaryRelativePath);
         const launchedDir = incomingItems.find(d => d.isDirectory && d.path === cleanPrimary);
         setSelectedFolder({
           provider: launchedDir?.cloudProvider || provider,
@@ -718,130 +461,64 @@ export default function App() {
     },
 
     onFolderChildrenLoaded: (basePath, provider, childrenItems) => {
-      setFiles(prev => {
-        const cleanBase = basePath.replace(/^\/+|\/+$/g, '');
-        const existingMap = new Map<string, CloudFile>();
-        for (const item of prev) {
-          const key = `${item.isDirectory ? 'dir' : 'file'}:${item.cloudProvider}:${item.path}`;
-          if (item.isDirectory && item.path === cleanBase && (!provider || item.cloudProvider === provider)) {
-            existingMap.set(key, {
-              ...item,
-              childrenLoaded: true,
-              isLoadingChildren: false,
-            });
-          } else {
-            existingMap.set(key, item);
-          }
-        }
-
-        for (const child of childrenItems) {
-          const key = `${child.isDirectory ? 'dir' : 'file'}:${child.cloudProvider}:${child.path}`;
-          const prevItem = existingMap.get(key);
-          if (prevItem && !child.isDirectory && prevItem.contentLoaded) {
-            existingMap.set(key, {
-              ...prevItem,
-              size: child.size ?? prevItem.size,
-              modifiedMs: child.modifiedMs ?? prevItem.modifiedMs,
-            });
-          } else {
-            existingMap.set(key, child);
-          }
-        }
-
-        return Array.from(existingMap.values());
-      });
+      commitFiles(prev =>
+        workspaceFileController.mergeFolderChildren(prev, basePath, provider, childrenItems)
+      );
     },
 
-    onFolderChildrenLoadError: (basePath, error) => {
-      const cleanBase = basePath.replace(/^\/+|\/+$/g, '');
-      setFiles(prev =>
-        prev.map(item =>
-          item.isDirectory && item.path === cleanBase
-            ? { ...item, isLoadingChildren: false }
-            : item
-        )
-      );
+    onFolderChildrenLoadError: (basePath, error, provider) => {
+      const cleanBase = fileSystemService.normalizeRelativePath(basePath);
+      commitFiles(prev => workspaceFileController.clearFolderLoadingState(prev, cleanBase, provider));
       notify(`Failed to list ${cleanBase}: ${error}`);
     },
 
-    onFileContentLoaded: (relativePath, updatedFields) => {
-      setFiles(prev =>
-        prev.map(f => {
-          if (!f.isDirectory && f.path === relativePath) {
-            if (typeof updatedFields.content === 'string') {
-              latestContentByIdRef.current[f.id] = updatedFields.content;
-            }
-            return {
-              ...f,
-              ...updatedFields,
-              externalVersion: (f.externalVersion ?? 0) + 1,
-            };
-          }
-          return f;
-        })
+    onFileContentLoaded: (relativePath, updatedFields, meta?: FileReadMatchMeta) => {
+      const { nextFiles, updatedLocalIds } = workspaceFileController.applyFileContentLoaded(
+        filesRef.current,
+        relativePath,
+        updatedFields,
+        meta
       );
+      if (typeof updatedFields.content === 'string') {
+        updatedLocalIds.forEach(id => {
+          latestContentByIdRef.current[id] = updatedFields.content as string;
+        });
+      }
+      filesRef.current = nextFiles;
+      setFiles(nextFiles);
     },
 
-    onFileContentLoadError: (relativePath, error) => {
-      setFiles(prev =>
-        prev.map(f =>
-          !f.isDirectory && f.path === relativePath
-            ? { ...f, isLoadingContent: false, loadError: error }
-            : f
-        )
+    onFileContentLoadError: (relativePath, error, meta?: FileReadMatchMeta) => {
+      commitFiles(prev =>
+        workspaceFileController.applyFileContentLoadError(prev, relativePath, error, meta)
       );
       notify(`Failed to load ${relativePath}: ${error}`);
     },
 
     onFileSaveConfirmed: (localId, res: H2SaveFileRes, savedContent: string) => {
-      let hasNewerLocalEdits = false;
-      setFiles(prev =>
-        prev.map(f => {
-          if (f.id === localId) {
-            const latestContent = latestContentByIdRef.current[f.id] ?? f.content;
-            const stillModified = latestContent !== savedContent;
-            hasNewerLocalEdits = stillModified;
-            const resolvedProvider = res.provider || f.cloudProvider;
-            const belongsToActiveExplorer =
-              !selectedDrive || selectedDrive === 'all' || resolvedProvider === selectedDrive;
-            return {
-              ...f,
-              isUntitled: false,
-              hiddenFromExplorer: belongsToActiveExplorer ? false : f.hiddenFromExplorer,
-              cloudProvider: resolvedProvider,
-              cloudFileId: res.fileId ?? f.cloudFileId,
-              parentId: res.parentFolderId ?? f.parentId,
-              path: res.relativePath || f.path,
-              name: res.filename || f.name,
-              mimeType: res.filename ? inferMimeType(res.filename) : f.mimeType,
-              revision: res.revision ?? f.revision,
-              externalChange: null,
-              size: res.sizeBytes ?? f.size,
-              modifiedMs: res.modifiedMs ?? f.modifiedMs,
-              lastModified: res.modifiedMs
-                ? new Date(res.modifiedMs).toLocaleTimeString()
-                : new Date().toLocaleTimeString(),
-              isDirty: stillModified,
-            };
-          }
-          return f;
-        })
+      // Pure synchronous calculation avoids React 19 batched state-updater race bugs
+      const { nextFiles, hasNewerLocalEdits } = workspaceFileController.applyFileSaveConfirmed(
+        filesRef.current,
+        localId,
+        res,
+        savedContent,
+        latestContentByIdRef.current,
+        selectedDriveRef.current
       );
+      filesRef.current = nextFiles;
+      setFiles(nextFiles);
 
       const shouldAutoClose =
-        pendingSaveThenCloseIdsRef.current.has(localId) && !hasNewerLocalEdits;
+        tabHistoryRef.current.hasPendingSaveThenClose(localId) && !hasNewerLocalEdits;
 
       if (shouldAutoClose) {
-        pendingSaveThenCloseIdsRef.current.delete(localId);
-        setOpenTabs(prev => {
-          const nextTabs = prev.filter(t => t.fileId !== localId);
-          setActiveTabId(curr =>
-            curr === localId ? nextTabs[nextTabs.length - 1]?.fileId ?? null : curr
-          );
-          return nextTabs;
-        });
+        tabHistoryRef.current.clearPendingSaveThenClose(localId);
+        const nextTabs = commitOpenTabs(prev => prev.filter(t => t.fileId !== localId));
+        commitActiveTabId(curr =>
+          curr === localId ? nextTabs[nextTabs.length - 1]?.fileId ?? null : curr
+        );
       } else {
-        setOpenTabs(prev =>
+        commitOpenTabs(prev =>
           prev.map(t =>
             t.fileId === localId
               ? {
@@ -855,17 +532,19 @@ export default function App() {
         );
       }
 
-      notify(`Saved ${res.filename || res.relativePath} to ${res.provider || cloudProvider}`);
+      notify(
+        `Saved ${res.filename || res.relativePath} to ${res.provider || cloudProviderRef.current}`
+      );
     },
 
     onFileSaveError: (localId, error) => {
-      pendingSaveThenCloseIdsRef.current.delete(localId);
+      tabHistoryRef.current.clearPendingSaveThenClose(localId);
       notify(`Save error: ${error}`);
     },
 
     onFileSaveConflict: (info: H2SaveConflictInfo) => {
-      pendingSaveThenCloseIdsRef.current.delete(info.localId);
-      setFiles(prev =>
+      tabHistoryRef.current.clearPendingSaveThenClose(info.localId);
+      commitFiles(prev =>
         prev.map(f =>
           f.id === info.localId
             ? {
@@ -886,12 +565,11 @@ export default function App() {
     },
 
     onFileChangedEvent: (event: H2FileChangedEvent, { isSelfOrigin }) => {
-      // Echo suppression: skip our own session's edits unless resync_required is emitted
       if (isSelfOrigin && event.eventType !== 'resync_required') {
         return;
       }
 
-      const cleanEventPath = (event.relativePath || '').replace(/^\/+|\/+$/g, '');
+      const cleanEventPath = fileSystemService.normalizeRelativePath(event.relativePath || '');
       const matchedFile = filesRef.current.find(
         f =>
           !f.isDirectory &&
@@ -904,21 +582,20 @@ export default function App() {
         notify(`Live watch warning (${cleanEventPath}): ${event.error || 'Watcher interrupted'}`);
         return;
       }
-
       if (!matchedFile) return;
 
       if (event.eventType === 'resync_required') {
-        // Re-stat lightweight metadata to determine whether the file actually changed or vanished
-        void statCloudFileRef.current?.({
-          provider: matchedFile.cloudProvider,
-          driveRoot: matchedFile.driveRoot,
-          relativePath: matchedFile.path,
-          fileId: matchedFile.cloudFileId,
-        })
+        void statCloudFileRef.current
+          ?.({
+            provider: matchedFile.cloudProvider,
+            driveRoot: matchedFile.driveRoot,
+            relativePath: matchedFile.path,
+            fileId: matchedFile.cloudFileId,
+          })
           .then(stat => {
             if (!stat) return;
             if (!stat.exists) {
-              setFiles(prev =>
+              commitFiles(prev =>
                 prev.map(f =>
                   f.id === matchedFile.id
                     ? {
@@ -936,10 +613,10 @@ export default function App() {
             } else if (stat.revision && stat.revision !== matchedFile.revision) {
               const latestRecord = filesRef.current.find(f => f.id === matchedFile.id);
               if (latestRecord && !latestRecord.isDirty) {
-                readCloudFileRef.current?.(latestRecord);
+                void readCloudFileRef.current?.(latestRecord);
                 notify(`Resynced "${latestRecord.name}" from ${latestRecord.cloudProvider}`);
               } else if (latestRecord) {
-                setFiles(prev =>
+                commitFiles(prev =>
                   prev.map(f =>
                     f.id === latestRecord.id
                       ? {
@@ -970,19 +647,17 @@ export default function App() {
           return;
         }
         if (!matchedFile.isDirty) {
-          // Clean local buffer: silently reload fresh cloud content
-          setFiles(prev =>
+          commitFiles(prev =>
             prev.map(f =>
               f.id === matchedFile.id
                 ? { ...f, isLoadingContent: true, loadError: undefined, externalChange: null }
                 : f
             )
           );
-          readCloudFileRef.current?.(matchedFile);
+          void readCloudFileRef.current?.(matchedFile);
           notify(`Reloaded "${matchedFile.name}" after external cloud update`);
         } else {
-          // Dirty local buffer: never discard user edits — display inline banner
-          setFiles(prev =>
+          commitFiles(prev =>
             prev.map(f =>
               f.id === matchedFile.id
                 ? {
@@ -1008,7 +683,7 @@ export default function App() {
       if (event.eventType === 'deleted') {
         const isOpen = openTabsRef.current.some(t => t.fileId === matchedFile.id);
         if (isOpen || matchedFile.isDirty) {
-          setFiles(prev =>
+          commitFiles(prev =>
             prev.map(f =>
               f.id === matchedFile.id
                 ? {
@@ -1026,7 +701,7 @@ export default function App() {
           );
           notify(`"${matchedFile.name}" was deleted externally`);
         } else {
-          setFiles(prev => prev.filter(f => f.id !== matchedFile.id));
+          commitFiles(prev => prev.filter(f => f.id !== matchedFile.id));
         }
         return;
       }
@@ -1045,11 +720,11 @@ export default function App() {
     },
 
     onFolderChangedEvent: (event: H2FolderChangedEvent, { isSelfOrigin }) => {
-      if (isSelfOrigin && event.eventType !== 'resync_required') {
-        return;
-      }
+      if (isSelfOrigin && event.eventType !== 'resync_required') return;
       if (event.eventType === 'watch_error') {
-        notify(`Folder watch warning (${event.watchedRelativePath || '/'}): ${event.error || 'Interrupted'}`);
+        notify(
+          `Folder watch warning (${event.watchedRelativePath || '/'}): ${event.error || 'Interrupted'}`
+        );
         return;
       }
       if (
@@ -1065,44 +740,15 @@ export default function App() {
     },
 
     onItemDeleted: (itemType, relativePath, res: H2DeleteFileRes | H2DeleteFolderRes) => {
-      // Never auto-close open tabs when deleting from the Explorer: keep open file tabs intact
-      // with hiddenFromExplorer: true and an inline recovery banner (Re-save / Save As Copy).
-      const openFileIds = new Set(
-        openTabsRef.current
-          .filter(t => !t.kind || t.kind === 'file')
-          .map(t => t.fileId)
+      commitFiles(prev =>
+        workspaceFileController.applyItemDeletion(
+          prev,
+          openTabsRef.current,
+          itemType,
+          relativePath,
+          res
+        )
       );
-      const fileId = 'fileId' in res ? res.fileId : undefined;
-      const deleteActionLabel = res.trashed ? 'moved to trash' : 'deleted';
-
-      setFiles(prev => {
-        const next: CloudFile[] = [];
-        for (const item of prev) {
-          const isMatch =
-            itemType === 'folder'
-              ? item.path === relativePath ||
-                item.path.startsWith(`${relativePath}/`) ||
-                (Boolean(res.folderId) && item.folderId === res.folderId)
-              : item.path === relativePath || (Boolean(fileId) && item.cloudFileId === fileId);
-
-          if (isMatch) {
-            if (!item.isDirectory && openFileIds.has(item.id)) {
-              next.push({
-                ...item,
-                hiddenFromExplorer: true,
-                externalChange: {
-                  eventType: 'deleted',
-                  message: `This file was ${deleteActionLabel} from the Explorer. You can re-save it to cloud or Save As a copy.`,
-                },
-              });
-            }
-          } else {
-            next.push(item);
-          }
-        }
-        return next;
-      });
-
       notify(`${res.trashed ? 'Trashed' : 'Deleted'} ${relativePath}`);
     },
 
@@ -1111,56 +757,8 @@ export default function App() {
     },
 
     onFolderCreated: (res: H2CreateFolderRes, fallback) => {
-      const resolvedPath = (res.relativePath || fallback.relativePath).replace(/^\/+|\/+$/g, '');
-      const resolvedProvider = res.provider || fallback.provider;
-      const parts = resolvedPath.split('/').filter(Boolean);
-      const leafName = res.folderName || parts[parts.length - 1] || resolvedPath;
-
-      setFiles(prev => {
-        const next = [...prev];
-        let accum = '';
-        for (let i = 0; i < parts.length; i++) {
-          const part = parts[i];
-          accum = accum ? `${accum}/${part}` : part;
-          const isLeaf = i === parts.length - 1;
-          const parentPath = accum.includes('/') ? accum.slice(0, accum.lastIndexOf('/')) : '';
-          const existingIdx = next.findIndex(
-            item => item.isDirectory && item.path === accum && item.cloudProvider === resolvedProvider
-          );
-
-          if (existingIdx >= 0) {
-            if (isLeaf) {
-              next[existingIdx] = {
-                ...next[existingIdx],
-                folderId: res.folderId ?? next[existingIdx].folderId,
-                name: leafName,
-                parentRelativePath: res.parentRelativePath ?? parentPath,
-                childrenLoaded: true,
-                driveRoot: fallback.driveRoot,
-                lastModified: new Date().toLocaleTimeString(),
-              };
-            }
-          } else {
-            next.push({
-              id: `dir-${resolvedProvider}-${accum}`,
-              folderId: isLeaf ? res.folderId : undefined,
-              name: isLeaf ? leafName : part,
-              path: accum,
-              parentRelativePath: isLeaf ? (res.parentRelativePath ?? parentPath) : parentPath,
-              content: '',
-              contentLoaded: true,
-              childrenLoaded: true,
-              driveRoot: fallback.driveRoot,
-              isDirectory: true,
-              cloudProvider: resolvedProvider,
-              lastModified: new Date().toLocaleTimeString(),
-            });
-          }
-        }
-        return next;
-      });
-
-      notify(`Created folder ${resolvedPath}`);
+      commitFiles(prev => workspaceFileController.applyFolderCreation(prev, res, fallback));
+      notify(`Created folder ${res.relativePath || fallback.relativePath}`);
     },
 
     onFolderCreateError: (relativePath, error) => {
@@ -1203,7 +801,8 @@ export default function App() {
           itemId: info.itemId,
           oldRelativePath: info.oldRelativePath,
           targetRelativePath: info.targetRelativePath,
-          suggestedRelativePath: buildUniqueSuggestion(
+          suggestedRelativePath: workspaceFileController.buildUniqueSuggestion(
+            filesRef.current,
             info.targetRelativePath,
             info.itemType,
             info.provider
@@ -1223,18 +822,31 @@ export default function App() {
     statCloudFileRef.current = statCloudFile;
   }, [statCloudFile]);
 
-  // Keep the browser tab favicon black when disconnected/connecting and deep red when connected
+  // Dynamic favicon reflecting bridge connectivity
   useDynamicFavicon(extensionStatus === 'connected');
 
-  // Derived v1.6 permission / capability flags
+  // Derived v1.6 permission & capability flags
   const isReadOnly = extensionStatus === 'connected' && handshakeInfo?.accessMode === 'readonly';
-  const canSave = !isReadOnly && (extensionStatus !== 'connected' || handshakeInfo?.capabilities?.save !== false);
-  const canCreateFiles = !isReadOnly && (extensionStatus !== 'connected' || handshakeInfo?.capabilities?.createFiles !== false);
-  const canCreateFolders = !isReadOnly && (extensionStatus !== 'connected' || handshakeInfo?.capabilities?.createFolders !== false);
-  const canDeleteFiles = !isReadOnly && (extensionStatus !== 'connected' || handshakeInfo?.capabilities?.deleteFiles !== false);
-  const canDeleteFolders = !isReadOnly && (extensionStatus !== 'connected' || handshakeInfo?.capabilities?.deleteFolders !== false);
-  const canMoveFiles = !isReadOnly && (extensionStatus !== 'connected' || handshakeInfo?.capabilities?.moveFiles !== false);
-  const canMoveFolders = !isReadOnly && (extensionStatus !== 'connected' || handshakeInfo?.capabilities?.moveFolders !== false);
+  const canSave =
+    !isReadOnly && (extensionStatus !== 'connected' || handshakeInfo?.capabilities?.save !== false);
+  const canCreateFiles =
+    !isReadOnly &&
+    (extensionStatus !== 'connected' || handshakeInfo?.capabilities?.createFiles !== false);
+  const canCreateFolders =
+    !isReadOnly &&
+    (extensionStatus !== 'connected' || handshakeInfo?.capabilities?.createFolders !== false);
+  const canDeleteFiles =
+    !isReadOnly &&
+    (extensionStatus !== 'connected' || handshakeInfo?.capabilities?.deleteFiles !== false);
+  const canDeleteFolders =
+    !isReadOnly &&
+    (extensionStatus !== 'connected' || handshakeInfo?.capabilities?.deleteFolders !== false);
+  const canMoveFiles =
+    !isReadOnly &&
+    (extensionStatus !== 'connected' || handshakeInfo?.capabilities?.moveFiles !== false);
+  const canMoveFolders =
+    !isReadOnly &&
+    (extensionStatus !== 'connected' || handshakeInfo?.capabilities?.moveFolders !== false);
 
   const connectedDrives = useMemo<CloudProvider[]>(() => {
     const driveMap = handshakeInfo?.drives;
@@ -1250,6 +862,13 @@ export default function App() {
     return ['pcloud'];
   }, [handshakeInfo?.drives, handshakeInfo?.provider]);
 
+  const defaultModalDrive: CloudProvider =
+    selectedDrive && selectedDrive !== 'all'
+      ? selectedDrive
+      : cloudProvider !== 'all' && cloudProvider !== 'Standalone'
+        ? cloudProvider
+        : connectedDrives[0] || 'pcloud';
+
   const activeFile = useMemo(
     () => files.find(f => f.id === activeTabId && !f.isDirectory) || null,
     [files, activeTabId]
@@ -1258,40 +877,31 @@ export default function App() {
     () => openTabs.find(t => t.fileId === activeTabId),
     [openTabs, activeTabId]
   );
-
   const saveAsTargetFile = useMemo(
     () => files.find(f => f.id === saveAsTargetFileId && !f.isDirectory) || null,
     [files, saveAsTargetFileId]
   );
-
   const dirtyFilesCount = useMemo(
     () => files.filter(f => !f.isDirectory && f.isDirty).length,
     [files]
   );
+  const hasActiveTextEditor = useMemo(
+    () => workspaceFileController.hasActiveTextEditor(activeFile, activeTab),
+    [activeFile, activeTab]
+  );
 
-  // True when the active tab is a loaded text/code document mounted in Monaco
-  const hasActiveTextEditor = useMemo(() => {
-    if (!activeFile) return false;
-    if (activeTab?.kind && activeTab.kind !== 'file') return false;
-    if (activeFile.isLoadingContent || activeFile.contentLoaded === false) return false;
-    if (isMarkdownFile(activeFile.name) && activeTab?.previewMode === 'preview') return false;
-    if (
-      activeFile.isBinary ||
-      activeFile.contentType === 'binary' ||
-      activeFile.encoding === 'base64' ||
-      isImageFile(activeFile.name) ||
-      isVideoFile(activeFile.name) ||
-      isAudioFile(activeFile.name, activeFile.mimeType) ||
-      isPdfFile(activeFile.name, activeFile.mimeType) ||
-      isKnownBinaryExtension(activeFile.name)
-    ) {
-      return false;
-    }
-    return true;
-  }, [activeFile, activeTab?.kind, activeTab?.previewMode]);
+  // Prompt before closing or refreshing the browser tab whenever unsaved edits exist
+  useEffect(() => {
+    if (dirtyFilesCount === 0) return;
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [dirtyFilesCount]);
 
-  // v1.6 Real-Time Observation: automatically observe the currently active cloud file
-  // and cleanly unobserve when switching tabs, closing files, or disconnecting.
+  // v1.6 Real-Time Observation for the active cloud file
   const activeObserveTarget = useMemo(() => {
     if (
       extensionStatus !== 'connected' ||
@@ -1359,196 +969,144 @@ export default function App() {
     unobserveCloud,
   ]);
 
-  // Sync persisted sidebar width into CSS custom property without inline JSX styles
-  useEffect(() => {
-    document.documentElement.style.setProperty('--monarch-sidebar-width', `${settings.sidebarWidth}px`);
-  }, [settings.sidebarWidth]);
-
-  const handleSidebarResizeMouseDown = useCallback(
-    (e: React.MouseEvent<HTMLDivElement>) => {
-      e.preventDefault();
-      const startX = e.clientX;
-      const startWidth = settings.sidebarWidth;
-      let latestWidth = startWidth;
-      setIsResizingSidebar(true);
-
-      const handleMouseMove = (moveEvent: MouseEvent) => {
-        const delta = moveEvent.clientX - startX;
-        const clamped = Math.min(560, Math.max(180, Math.round(startWidth + delta)));
-        latestWidth = clamped;
-        document.documentElement.style.setProperty('--monarch-sidebar-width', `${clamped}px`);
-      };
-
-      const handleMouseUp = () => {
-        window.removeEventListener('mousemove', handleMouseMove);
-        window.removeEventListener('mouseup', handleMouseUp);
-        setIsResizingSidebar(false);
-        updateSettings({ sidebarWidth: latestWidth });
-      };
-
-      window.addEventListener('mousemove', handleMouseMove);
-      window.addEventListener('mouseup', handleMouseUp);
-    },
-    [settings.sidebarWidth, updateSettings]
+  // Leak-free resizable sidebar hook
+  const handleCommitSidebarWidth = useCallback(
+    (width: number) => updateSettings({ sidebarWidth: width }),
+    [updateSettings]
   );
+  const { isResizingSidebar, handleSidebarResizeMouseDown, handleResetSidebarWidth } =
+    useSidebarResize({
+      sidebarWidth: settings.sidebarWidth,
+      onCommitWidth: handleCommitSidebarWidth,
+      onResetNotice: notify,
+    });
 
   const handleCursorChange = useCallback((pos: { line: number; col: number }, selLen: number) => {
     setCursorPos(prev => (prev.line === pos.line && prev.col === pos.col ? prev : pos));
     setSelectionLength(prev => (prev === selLen ? prev : selLen));
   }, []);
 
-  // Manual sample workspace loader when disconnected (merges with existing open tabs instead of closing them)
+  // Load sample offline workspace while keeping existing open/dirty/untitled tabs intact
   const handleLoadSampleWorkspace = useCallback(() => {
-    const sampleIds = new Set(INITIAL_CLOUD_FILES.map(f => f.id));
-    const openFileIds = new Set(
-      openTabsRef.current
-        .filter(t => !t.kind || t.kind === 'file')
-        .map(t => t.fileId)
+    commitFiles(prev =>
+      workspaceFileController.applySampleWorkspaceMerge(prev, openTabsRef.current)
     );
-    const preservedOpenFiles = filesRef.current
-      .filter(f => !f.isDirectory && !sampleIds.has(f.id) && (openFileIds.has(f.id) || f.isUntitled || f.isDirty))
-      .map(f => (f.isUntitled ? f : { ...f, hiddenFromExplorer: true }));
-
-    const mergedFiles = [...INITIAL_CLOUD_FILES, ...preservedOpenFiles];
-    filesRef.current = mergedFiles;
-    setFiles(mergedFiles);
     setCloudProvider('Standalone');
     setSelectedDrive(undefined);
     setWorkspaceName('FreshFood Vault');
 
     const sampleTabs: OpenTab[] = [
       { fileId: 'file-readme', path: 'README.md', title: 'README.md', previewMode: 'split' },
-      { fileId: 'file-engine-ts', path: 'src/api/freshfood-engine.ts', title: 'freshfood-engine.ts', previewMode: 'code' },
+      {
+        fileId: 'file-engine-ts',
+        path: 'src/api/freshfood-engine.ts',
+        title: 'freshfood-engine.ts',
+        previewMode: 'code',
+      },
     ];
-    setOpenTabs(prevTabs => {
+    commitOpenTabs(prevTabs => {
       const existingIds = new Set(prevTabs.map(t => t.fileId));
-      const additions = sampleTabs.filter(t => !existingIds.has(t.fileId));
-      return [...prevTabs, ...additions];
+      return [...prevTabs, ...sampleTabs.filter(t => !existingIds.has(t.fileId))];
     });
-    setActiveTabId('file-readme');
+    commitActiveTabId('file-readme');
     notify('Loaded sample workspace');
-  }, [notify]);
+  }, [commitFiles, commitOpenTabs, commitActiveTabId, notify]);
 
-  // Open or focus a singleton virtual editor tab (Bridge Status / Debugger / Preferences)
+  // Open or focus a singleton virtual editor tab
   const openVirtualTab = useCallback(
     (tabId: string, title: string, kind: OpenTabKind) => {
-      setOpenTabs(prev => {
+      commitOpenTabs(prev => {
         if (prev.some(t => t.fileId === tabId)) return prev;
-        return [
-          ...prev,
-          {
-            fileId: tabId,
-            path: title,
-            title,
-            previewMode: 'code',
-            kind,
-          },
-        ];
+        return [...prev, { fileId: tabId, path: title, title, previewMode: 'code', kind }];
       });
-      setActiveTabId(tabId);
+      commitActiveTabId(tabId);
     },
-    []
+    [commitOpenTabs, commitActiveTabId]
   );
 
-  const handleOpenBridgeStatus = useCallback(() => {
-    openVirtualTab(BRIDGE_STATUS_TAB_ID, 'Extension Bridge Status', 'bridge-status');
-  }, [openVirtualTab]);
+  const handleOpenBridgeStatus = useCallback(
+    () => openVirtualTab(BRIDGE_STATUS_TAB_ID, 'Extension Bridge Status', 'bridge-status'),
+    [openVirtualTab]
+  );
+  const handleOpenBridgeDebugger = useCallback(
+    () => openVirtualTab(BRIDGE_DEBUGGER_TAB_ID, 'Bridge Interactions Log', 'bridge-debugger'),
+    [openVirtualTab]
+  );
+  const handleOpenPreferences = useCallback(
+    () => openVirtualTab(PREFERENCES_TAB_ID, 'Preferences', 'preferences'),
+    [openVirtualTab]
+  );
+  const handleOpenSystemShortcuts = useCallback(
+    () => openVirtualTab(SYSTEM_SHORTCUTS_TAB_ID, 'System Shortcuts', 'system-shortcuts'),
+    [openVirtualTab]
+  );
+  const handleOpenCustomShortcuts = useCallback(
+    () => openVirtualTab(CUSTOM_SHORTCUTS_TAB_ID, 'Custom Shortcuts', 'custom-shortcuts'),
+    [openVirtualTab]
+  );
 
-  const handleOpenBridgeDebugger = useCallback(() => {
-    openVirtualTab(BRIDGE_DEBUGGER_TAB_ID, 'Bridge Interactions Log', 'bridge-debugger');
-  }, [openVirtualTab]);
-
-  const handleOpenPreferences = useCallback(() => {
-    openVirtualTab(PREFERENCES_TAB_ID, 'Preferences', 'preferences');
-  }, [openVirtualTab]);
-
-  const handleOpenSystemShortcuts = useCallback(() => {
-    openVirtualTab(SYSTEM_SHORTCUTS_TAB_ID, 'System Shortcuts', 'system-shortcuts');
-  }, [openVirtualTab]);
-
-  const handleOpenCustomShortcuts = useCallback(() => {
-    openVirtualTab(CUSTOM_SHORTCUTS_TAB_ID, 'Custom Shortcuts', 'custom-shortcuts');
-  }, [openVirtualTab]);
-
-  // File selection & lazy H2_READ_FILE_REQ hydration
+  // Select a workspace file (reads from filesRef so callback remains stable while typing)
   const handleSelectFile = useCallback(
     (fileId: string) => {
-      const file = files.find(f => f.id === fileId);
+      const file = filesRef.current.find(f => f.id === fileId);
       if (!file || file.isDirectory) return;
 
-      setOpenTabs(prev => {
-        const exists = prev.some(t => t.fileId === fileId);
-        if (exists) return prev;
-        return [...prev, { fileId: file.id, path: file.path, title: file.name, previewMode: 'split' }];
-      });
-      setActiveTabId(fileId);
+      commitOpenTabs(prev =>
+        prev.some(t => t.fileId === fileId)
+          ? prev
+          : [...prev, { fileId: file.id, path: file.path, title: file.name, previewMode: 'split' }]
+      );
+      commitActiveTabId(fileId);
 
       if (file.contentLoaded === false && !file.isLoadingContent) {
-        setFiles(prev =>
-          prev.map(f => (f.id === fileId ? { ...f, isLoadingContent: true, loadError: undefined } : f))
+        commitFiles(prev =>
+          prev.map(f =>
+            f.id === fileId ? { ...f, isLoadingContent: true, loadError: undefined } : f
+          )
         );
-        readCloudFile(file);
+        void readCloudFile(file);
       }
     },
-    [files, readCloudFile]
+    [commitOpenTabs, commitActiveTabId, commitFiles, readCloudFile]
   );
 
-  // Select any tab (virtual Bridge/Preferences/Shortcuts tabs or workspace file tabs)
   const handleSelectTab = useCallback(
     (tabId: string) => {
-      if (
-        tabId === BRIDGE_STATUS_TAB_ID ||
-        tabId === BRIDGE_DEBUGGER_TAB_ID ||
-        tabId === PREFERENCES_TAB_ID ||
-        tabId === SYSTEM_SHORTCUTS_TAB_ID ||
-        tabId === CUSTOM_SHORTCUTS_TAB_ID
-      ) {
-        setActiveTabId(tabId);
+      if (VIRTUAL_TAB_IDS.has(tabId)) {
+        commitActiveTabId(tabId);
         return;
       }
       handleSelectFile(tabId);
     },
-    [handleSelectFile]
+    [commitActiveTabId, handleSelectFile]
   );
 
-  // Lazy folder expansion via H2_LIST_FOLDER_REQ
+  // Explorer drive / tree actions
   const handleExpandFolder = useCallback(
     (folder: CloudFile) => {
-      setFiles(prev =>
-        prev.map(item =>
-          item.id === folder.id ? { ...item, isLoadingChildren: true } : item
-        )
+      commitFiles(prev =>
+        prev.map(item => (item.id === folder.id ? { ...item, isLoadingChildren: true } : item))
       );
-      expandFolder(folder, 1);
+      void expandFolder(folder, 1);
     },
-    [expandFolder]
+    [commitFiles, expandFolder]
   );
 
-  // Switch connected drives (passes driveRoot: true so launched sessions can also browse full drive roots)
   const handleSelectDrive = useCallback(
     (drive: CloudProvider) => {
       setSelectedDrive(drive);
-      setSelectedFolder({
-        provider: drive === 'all' ? '' : drive,
-        path: '',
-        folderId: undefined,
-      });
-      switchDriveRoot(drive, 2);
+      setSelectedFolder({ provider: drive === 'all' ? '' : drive, path: '', folderId: undefined });
+      void switchDriveRoot(drive, 2);
     },
     [switchDriveRoot]
   );
 
-  // Return from full driveRoot view back to originally launchedScope
   const handleReturnToLaunchedScope = useCallback(() => {
     const scope = handshakeInfo?.launchedScope;
     if (!scope) return;
     setSelectedDrive(scope.provider);
-    setSelectedFolder({
-      provider: scope.provider,
-      path: '',
-      folderId: scope.rootFolderId,
-    });
-    requestWorkspaceTree({
+    setSelectedFolder({ provider: scope.provider, path: '', folderId: scope.rootFolderId });
+    void requestWorkspaceTree({
       provider: scope.provider,
       driveRoot: false,
       maxDepth: 2,
@@ -1559,64 +1117,66 @@ export default function App() {
   }, [handshakeInfo?.launchedScope, requestWorkspaceTree]);
 
   const handleRefreshTree = useCallback(() => {
-    requestWorkspaceTree({
-      provider: selectedDrive || handshakeInfo?.provider || 'all',
+    void requestWorkspaceTree({
+      provider: selectedDriveRef.current || handshakeInfo?.provider || 'all',
       driveRoot: Boolean(handshakeInfo?.driveRootActive),
       maxDepth: 2,
     });
-  }, [selectedDrive, handshakeInfo?.provider, handshakeInfo?.driveRootActive, requestWorkspaceTree]);
+  }, [handshakeInfo?.provider, handshakeInfo?.driveRootActive, requestWorkspaceTree]);
 
-  // Retry failed lazy file load (or reload explicitly as base64)
   const handleRetryLoadFile = useCallback(
     (file: CloudFile, encodingOverride?: 'utf-8' | 'base64') => {
-      setFiles(prev =>
+      commitFiles(prev =>
         prev.map(f =>
           f.id === file.id
             ? { ...f, isLoadingContent: true, loadError: undefined, externalChange: null }
             : f
         )
       );
-      readCloudFile(file, encodingOverride);
+      void readCloudFile(file, encodingOverride);
     },
-    [readCloudFile]
+    [commitFiles, readCloudFile]
   );
 
-  // v1.6 Conflict / External Change resolution: discard local edits & reload cloud copy
   const handleReloadFromCloud = useCallback(
     (file: CloudFile) => {
-      setFiles(prev =>
+      commitFiles(prev =>
         prev.map(f =>
           f.id === file.id
-            ? { ...f, isLoadingContent: true, loadError: undefined, externalChange: null, isDirty: false }
+            ? {
+                ...f,
+                isLoadingContent: true,
+                loadError: undefined,
+                externalChange: null,
+                isDirty: false,
+              }
             : f
         )
       );
-      readCloudFile(file);
+      void readCloudFile(file);
     },
-    [readCloudFile]
+    [commitFiles, readCloudFile]
   );
 
-  // v1.6 Conflict / External Change resolution: force-save local buffer without expectedRevision check
   const handleForceOverwriteCloud = useCallback(
     (file: CloudFile) => {
       const latestRecord = filesRef.current.find(f => f.id === file.id) || file;
       const freshContent = latestContentByIdRef.current[latestRecord.id] ?? latestRecord.content;
-      setFiles(prev =>
+      commitFiles(prev =>
         prev.map(f => (f.id === latestRecord.id ? { ...f, externalChange: null } : f))
       );
-      saveCloudFile({ ...latestRecord, content: freshContent }, { ignoreRevision: true });
+      void saveCloudFile({ ...latestRecord, content: freshContent }, { ignoreRevision: true });
     },
-    [saveCloudFile]
+    [commitFiles, saveCloudFile]
   );
 
-  // v1.6 Conflict / External Change resolution: dismiss banner while keeping current local buffer
-  const handleDismissExternalChange = useCallback((fileId: string) => {
-    setFiles(prev =>
-      prev.map(f => (f.id === fileId ? { ...f, externalChange: null } : f))
-    );
-  }, []);
+  const handleDismissExternalChange = useCallback(
+    (fileId: string) => {
+      commitFiles(prev => prev.map(f => (f.id === fileId ? { ...f, externalChange: null } : f)));
+    },
+    [commitFiles]
+  );
 
-  // Open Drive directly from File -> Open Drive menu (ensures Sidebar is visible and switches drive root)
   const handleOpenDriveFromMenu = useCallback(
     (drive: CloudProvider) => {
       const driveLabels: Record<string, string> = {
@@ -1632,7 +1192,11 @@ export default function App() {
         notify(`Clockie H2 bridge is offline — connect first to open ${label}.`);
         return;
       }
-      if (handshakeInfo?.drives && handshakeInfo.drives[drive] && !handshakeInfo.drives[drive].connected) {
+      if (
+        handshakeInfo?.drives &&
+        handshakeInfo.drives[drive] &&
+        !handshakeInfo.drives[drive].connected
+      ) {
         notify(`${label} is not currently connected in Clockie H2.`);
         return;
       }
@@ -1641,80 +1205,39 @@ export default function App() {
     [updateSettings, extensionStatus, handshakeInfo?.drives, handleSelectDrive, notify]
   );
 
-  // Open a file chosen in File -> Open... (OpenCloudFileModal) without disturbing open tabs or Explorer drive
   const handleOpenCloudFileSelection = useCallback(
     (selection: OpenCloudFileSelection) => {
-      const cleanPath = selection.relativePath.replace(/^\/+|\/+$/g, '');
-      const existing = filesRef.current.find(
-        f =>
-          !f.isDirectory &&
-          !f.isUntitled &&
-          f.cloudProvider === selection.provider &&
-          ((selection.fileId && f.cloudFileId === selection.fileId) || f.path === cleanPath)
+      const { nextFiles, targetFile, isNew } = workspaceFileController.resolveCloudFileSelection(
+        filesRef.current,
+        selection,
+        selectedDriveRef.current
       );
-
-      if (existing) {
-        handleSelectFile(existing.id);
+      if (!isNew) {
+        handleSelectFile(targetFile.id);
         return;
       }
 
-      const belongsToCurrentExplorer =
-        !selectedDrive || selectedDrive === 'all' || selection.provider === selectedDrive;
-      const parentPath = cleanPath.includes('/')
-        ? cleanPath.slice(0, cleanPath.lastIndexOf('/'))
-        : '';
-      const isBin =
-        selection.contentType === 'binary' ||
-        selection.encoding === 'base64' ||
-        isKnownBinaryExtension(selection.name);
-
-      const newFile: CloudFile = {
-        id: selection.fileId
-          ? `${selection.provider}:${String(selection.fileId)}`
-          : `h2-${selection.provider}-${cleanPath}`,
-        cloudFileId: selection.fileId,
-        parentId: selection.parentFolderId,
-        parentRelativePath: parentPath,
-        name: selection.name,
-        path: cleanPath,
-        content: '',
-        contentLoaded: false,
-        isLoadingContent: true,
-        driveRoot: selection.driveRoot,
-        isDirectory: false,
-        hiddenFromExplorer: !belongsToCurrentExplorer,
-        cloudProvider: selection.provider,
-        mimeType: selection.mimeType || inferMimeType(selection.name),
-        contentType: selection.contentType,
-        encoding: selection.encoding,
-        revision: selection.revision,
-        size: selection.sizeBytes,
-        modifiedMs: selection.modifiedMs,
-        lastModified: selection.modifiedMs
-          ? new Date(selection.modifiedMs).toLocaleTimeString()
-          : undefined,
-        isBinary: isBin,
-        isDirty: false,
-      };
-
-      const nextFiles = [...filesRef.current, newFile];
       filesRef.current = nextFiles;
       setFiles(nextFiles);
-      setOpenTabs(prev =>
-        prev.some(t => t.fileId === newFile.id)
+      commitOpenTabs(prev =>
+        prev.some(t => t.fileId === targetFile.id)
           ? prev
           : [
               ...prev,
-              { fileId: newFile.id, path: newFile.path, title: newFile.name, previewMode: 'split' },
+              {
+                fileId: targetFile.id,
+                path: targetFile.path,
+                title: targetFile.name,
+                previewMode: 'split',
+              },
             ]
       );
-      setActiveTabId(newFile.id);
-      readCloudFile(newFile);
+      commitActiveTabId(targetFile.id);
+      void readCloudFile(targetFile);
     },
-    [handleSelectFile, selectedDrive, readCloudFile]
+    [handleSelectFile, commitOpenTabs, commitActiveTabId, readCloudFile]
   );
 
-  // View -> Refresh (Alt+V R): refreshes Explorer tree AND reloads active clean cloud file
   const handleViewRefresh = useCallback(() => {
     if (extensionStatus !== 'connected') {
       notify('Bridge is offline — nothing to refresh.');
@@ -1736,7 +1259,7 @@ export default function App() {
     }
   }, [extensionStatus, handleRefreshTree, activeFile, handleReloadFromCloud, notify]);
 
-  // Edit menu actions routed to active Monaco editor
+  // Edit & Go actions routed to Monaco Editor
   const handleEditAction = useCallback(
     async (action: EditorMenuAction) => {
       const handle = editorActionsRef.current;
@@ -1775,28 +1298,24 @@ export default function App() {
     [isReadOnly, notify]
   );
 
-  // Go menu: cycle between open tabs with wrap-around (Alt+Down / Alt+Up)
-  const handleSwitchTabByOffset = useCallback(
-    (offset: 1 | -1) => {
-      const tabs = openTabsRef.current;
-      if (tabs.length <= 1) return;
-      const currentIdx = tabs.findIndex(tab => tab.fileId === activeTabId);
-      const nextIdx =
-        currentIdx === -1 ? 0 : (currentIdx + offset + tabs.length) % tabs.length;
-      handleSelectTab(tabs[nextIdx].fileId);
-    },
-    [activeTabId, handleSelectTab]
-  );
-
   const handleNextTab = useCallback(() => {
-    handleSwitchTabByOffset(1);
-  }, [handleSwitchTabByOffset]);
+    const nextId = tabHistoryRef.current.computeNextTabByOffset(
+      openTabsRef.current,
+      activeTabIdRef.current,
+      1
+    );
+    if (nextId) handleSelectTab(nextId);
+  }, [handleSelectTab]);
 
   const handlePreviousTab = useCallback(() => {
-    handleSwitchTabByOffset(-1);
-  }, [handleSwitchTabByOffset]);
+    const prevId = tabHistoryRef.current.computeNextTabByOffset(
+      openTabsRef.current,
+      activeTabIdRef.current,
+      -1
+    );
+    if (prevId) handleSelectTab(prevId);
+  }, [handleSelectTab]);
 
-  // Go menu: move current line(s) down/up in Monaco (Ctrl+Shift+Down / Ctrl+Shift+Up)
   const handleMoveLineDown = useCallback(() => {
     if (!hasActiveTextEditor || isReadOnly) return;
     editorActionsRef.current?.moveLineDown();
@@ -1807,169 +1326,68 @@ export default function App() {
     editorActionsRef.current?.moveLineUp();
   }, [hasActiveTextEditor, isReadOnly]);
 
-  // Go menu: open Monaco Go to Line dialog (Alt+G G / Ctrl+G)
   const handleGoToLine = useCallback(() => {
     if (!hasActiveTextEditor) return;
     editorActionsRef.current?.goToLine();
   }, [hasActiveTextEditor]);
 
-  // Immediately close the given tab IDs, recording a snapshot for File -> Undo close tab (Alt+T U)
+  // Tab closing & undo-close history via TabHistoryManager
   const executeCloseTabs = useCallback(
     (tabIdsToClose: string[], discardDirty = false) => {
       if (tabIdsToClose.length === 0) return;
-      const closeSet = new Set(tabIdsToClose);
-
-      // Snapshot closed tabs (and their files) as a single undoable batch (single tab or Close All batch)
-      const currentTabs = openTabsRef.current;
-      const currentFiles = filesRef.current;
-      const batch: ClosedTabSnapshot[] = [];
-      currentTabs.forEach((tab, idx) => {
-        if (!closeSet.has(tab.fileId)) return;
-        const matchedFile =
-          !tab.kind || tab.kind === 'file'
-            ? currentFiles.find(f => f.id === tab.fileId && !f.isDirectory)
-            : undefined;
-        const latestText = matchedFile
-          ? latestContentByIdRef.current[matchedFile.id] ?? matchedFile.content
-          : undefined;
-        batch.push({
-          tab: { ...tab },
-          fileSnapshot: matchedFile
-            ? {
-                ...matchedFile,
-                content: latestText ?? matchedFile.content,
-                isDirty: discardDirty ? false : matchedFile.isDirty,
-              }
-            : undefined,
-          originalIndex: idx,
-        });
+      const transition = tabHistoryRef.current.computeCloseTabs({
+        currentTabs: openTabsRef.current,
+        currentFiles: filesRef.current,
+        activeTabId: activeTabIdRef.current,
+        tabIdsToClose,
+        latestContentMap: latestContentByIdRef.current,
+        discardDirty,
+        extensionStatus,
       });
 
-      if (batch.length > 0) {
-        closedTabsStackRef.current = [...closedTabsStackRef.current.slice(-19), batch];
-        setClosedTabsCount(closedTabsStackRef.current.length);
-      }
-
-      setOpenTabs(prev => {
-        const nextTabs = prev.filter(t => !closeSet.has(t.fileId));
-        setActiveTabId(curr => {
-          if (!curr || !closeSet.has(curr)) return curr;
-          if (nextTabs.length === 0) return null;
-          const closedIdx = prev.findIndex(t => t.fileId === curr);
-          const nextActive = nextTabs[Math.min(nextTabs.length - 1, Math.max(0, closedIdx - 1))];
-          return nextActive?.fileId ?? null;
-        });
-        return nextTabs;
+      transition.clearedContentIds.forEach(id => {
+        delete latestContentByIdRef.current[id];
       });
-
-      setFiles(prev =>
-        prev.flatMap(f => {
-          if (!closeSet.has(f.id)) return [f];
-          // Remove untitled scratchpads and detached hiddenFromExplorer files once explicitly closed
-          if (f.isUntitled || f.hiddenFromExplorer) {
-            delete latestContentByIdRef.current[f.id];
-            return [];
-          }
-          if (discardDirty && f.isDirty) {
-            delete latestContentByIdRef.current[f.id];
-            if (extensionStatus === 'connected') {
-              return [
-                {
-                  ...f,
-                  content: '',
-                  contentLoaded: false,
-                  isDirty: false,
-                  externalVersion: (f.externalVersion ?? 0) + 1,
-                },
-              ];
-            }
-            return [{ ...f, isDirty: false }];
-          }
-          return [f];
-        })
-      );
+      filesRef.current = transition.nextFiles;
+      setFiles(transition.nextFiles);
+      openTabsRef.current = transition.nextTabs;
+      setOpenTabs(transition.nextTabs);
+      commitActiveTabId(transition.nextActiveTabId);
+      setClosedTabsCount(transition.stackSize);
     },
-    [extensionStatus]
+    [extensionStatus, commitActiveTabId]
   );
 
-  // File -> Undo close tab (Alt+T U): restores the last closed tab or Close All batch
   const handleUndoCloseTab = useCallback(() => {
-    const stack = closedTabsStackRef.current;
-    if (stack.length === 0) {
+    const restored = tabHistoryRef.current.popRestoreBatch(
+      openTabsRef.current,
+      filesRef.current
+    );
+    if (!restored.restored) {
       notify('No recently closed tabs to reopen.');
       return;
     }
 
-    const batch = stack.pop()!;
-    setClosedTabsCount(stack.length);
-
-    const filesToReload: CloudFile[] = [];
-    const currentFiles = [...filesRef.current];
-    let filesChanged = false;
-
-    for (const snap of batch) {
-      if (!snap.fileSnapshot) continue;
-      const existingIdx = currentFiles.findIndex(f => f.id === snap.fileSnapshot!.id);
-      if (existingIdx >= 0) {
-        const existing = currentFiles[existingIdx];
-        if (existing.contentLoaded === false && !existing.isLoadingContent) {
-          currentFiles[existingIdx] = {
-            ...existing,
-            isLoadingContent: true,
-            loadError: undefined,
-          };
-          filesToReload.push(currentFiles[existingIdx]);
-          filesChanged = true;
-        }
-      } else {
-        const restored: CloudFile = {
-          ...snap.fileSnapshot,
-          externalVersion: (snap.fileSnapshot.externalVersion ?? 0) + 1,
-        };
-        if (restored.contentLoaded) {
-          latestContentByIdRef.current[restored.id] = restored.content;
-        } else if (!restored.isUntitled) {
-          restored.isLoadingContent = true;
-          filesToReload.push(restored);
-        }
-        currentFiles.push(restored);
-        filesChanged = true;
-      }
+    Object.assign(latestContentByIdRef.current, restored.restoredContentById);
+    filesRef.current = restored.nextFiles;
+    setFiles(restored.nextFiles);
+    openTabsRef.current = restored.nextTabs;
+    setOpenTabs(restored.nextTabs);
+    if (restored.nextActiveTabId) {
+      commitActiveTabId(restored.nextActiveTabId);
     }
-
-    if (filesChanged) {
-      filesRef.current = currentFiles;
-      setFiles(currentFiles);
-    }
-
-    setOpenTabs(prev => {
-      const next = [...prev];
-      const existingIds = new Set(next.map(t => t.fileId));
-      const sorted = [...batch].sort((a, b) => a.originalIndex - b.originalIndex);
-      for (const snap of sorted) {
-        if (existingIds.has(snap.tab.fileId)) continue;
-        const insertAt = Math.min(Math.max(0, snap.originalIndex), next.length);
-        next.splice(insertAt, 0, snap.tab);
-        existingIds.add(snap.tab.fileId);
-      }
-      return next;
+    setClosedTabsCount(restored.stackSize);
+    restored.filesToReload.forEach(file => {
+      void readCloudFile(file);
     });
 
-    const lastRestored = batch[batch.length - 1];
-    if (lastRestored) {
-      setActiveTabId(lastRestored.tab.fileId);
-    }
-
-    filesToReload.forEach(file => readCloudFile(file));
-
     notify(
-      batch.length === 1
-        ? `Reopened ${batch[0].tab.title}`
-        : `Reopened ${batch.length} closed tabs`
+      restored.restoredCount === 1
+        ? `Reopened ${restored.singleTitle || 'tab'}`
+        : `Reopened ${restored.restoredCount} closed tabs`
     );
-  }, [readCloudFile, notify]);
+  }, [commitActiveTabId, readCloudFile, notify]);
 
-  // Tab close (checks for unsaved edits before closing file tabs)
   const handleCloseTab = useCallback(
     (fileId: string, e?: React.MouseEvent) => {
       e?.stopPropagation();
@@ -1988,26 +1406,24 @@ export default function App() {
   );
 
   const handleCloseAllTabs = useCallback(() => {
-    const targetIds = openTabs.map(t => t.fileId);
+    const targetIds = openTabsRef.current.map(t => t.fileId);
     if (targetIds.length === 0) return;
     const targetSet = new Set(targetIds);
     const dirtyFiles = filesRef.current.filter(
       f => targetSet.has(f.id) && !f.isDirectory && f.isDirty
     );
     if (dirtyFiles.length > 0) {
-      setPendingCloseRequest({
-        mode: 'all',
-        targetFileIds: targetIds,
-        dirtyFiles,
-      });
+      setPendingCloseRequest({ mode: 'all', targetFileIds: targetIds, dirtyFiles });
       return;
     }
     executeCloseTabs(targetIds, false);
-  }, [openTabs, executeCloseTabs]);
+  }, [executeCloseTabs]);
 
   const handleCloseOtherTabs = useCallback(
     (keepFileId: string) => {
-      const targetIds = openTabs.filter(t => t.fileId !== keepFileId).map(t => t.fileId);
+      const targetIds = openTabsRef.current
+        .filter(t => t.fileId !== keepFileId)
+        .map(t => t.fileId);
       if (targetIds.length === 0) return;
       const targetSet = new Set(targetIds);
       const dirtyFiles = filesRef.current.filter(
@@ -2024,55 +1440,40 @@ export default function App() {
       }
       executeCloseTabs(targetIds, false);
     },
-    [openTabs, executeCloseTabs]
+    [executeCloseTabs]
   );
 
-  const handleSetPreviewMode = useCallback((fileId: string, mode: 'code' | 'split' | 'preview') => {
-    setOpenTabs(prev => prev.map(t => (t.fileId === fileId ? { ...t, previewMode: mode } : t)));
-  }, []);
+  const handleSetPreviewMode = useCallback(
+    (fileId: string, mode: 'code' | 'split' | 'preview') => {
+      commitOpenTabs(prev =>
+        prev.map(t => (t.fileId === fileId ? { ...t, previewMode: mode } : t))
+      );
+    },
+    [commitOpenTabs]
+  );
 
-  // Create a standalone untitled scratchpad file (File -> New -> Text file / Markdown file)
+  // Create standalone untitled scratchpad file
   const handleNewFile = useCallback(
     (kind: 'txt' | 'md' = 'txt') => {
       const num = untitledCounterRef.current++;
-      const ext = kind === 'md' ? 'md' : 'txt';
-      const title = `Untitled-${num}.${ext}`;
-      const newId = `untitled-${Date.now()}-${num}`;
-      const newFile: CloudFile = {
-        id: newId,
-        name: title,
-        path: title,
-        parentRelativePath: '',
-        content: '',
-        externalVersion: 1,
-        contentLoaded: true,
-        driveRoot: false,
-        isDirectory: false,
-        isUntitled: true,
-        cloudProvider: 'Local Scratchpad',
-        mimeType: kind === 'md' ? 'text/markdown' : 'text/plain',
-        contentType: 'text',
-        encoding: 'utf-8',
-        lastModified: new Date().toLocaleTimeString(),
-        isDirty: false,
-      };
+      const newFile = workspaceFileController.createUntitledFile(kind, num);
+      latestContentByIdRef.current[newFile.id] = '';
 
-      latestContentByIdRef.current[newId] = '';
-      setFiles(prev => [...prev, newFile]);
-      setOpenTabs(prev => [
+      commitFiles(prev => [...prev, newFile]);
+      commitOpenTabs(prev => [
         ...prev,
         {
-          fileId: newId,
-          path: title,
-          title,
+          fileId: newFile.id,
+          path: newFile.path,
+          title: newFile.name,
           previewMode: kind === 'md' ? 'split' : 'code',
         },
       ]);
-      setActiveTabId(newId);
-      setEditorFocusSignal({ fileId: newId, nonce: Date.now() + Math.random() });
-      notify(`New ${kind === 'md' ? 'Markdown' : 'text'} file: ${title}`);
+      commitActiveTabId(newFile.id);
+      setEditorFocusSignal({ fileId: newFile.id, nonce: Date.now() + Math.random() });
+      notify(`New ${kind === 'md' ? 'Markdown' : 'text'} file: ${newFile.name}`);
     },
-    [notify]
+    [commitFiles, commitOpenTabs, commitActiveTabId, notify]
   );
 
   const handleNewTextFile = useCallback(() => handleNewFile('txt'), [handleNewFile]);
@@ -2087,17 +1488,20 @@ export default function App() {
     (fileId: string, newContent: string) => {
       if (isReadOnly) return;
       latestContentByIdRef.current[fileId] = newContent;
-      setFiles(prev =>
+      commitFiles(prev =>
         prev.map(f => (f.id === fileId ? { ...f, content: newContent, isDirty: true } : f))
       );
     },
-    [isReadOnly]
+    [isReadOnly, commitFiles]
   );
 
-  // Open Save As... modal for the active file or a specified file
+  // Save / Save As / Save All / Unsaved Close workflows
   const handleOpenSaveAs = useCallback(
     (targetOverride?: CloudFile) => {
-      const target = targetOverride || activeFile;
+      const target =
+        targetOverride ||
+        filesRef.current.find(f => f.id === activeTabIdRef.current && !f.isDirectory) ||
+        null;
       if (!target) return;
       if (target.isLoadingContent || target.contentLoaded === false) {
         notify('Wait for file content to finish loading before saving.');
@@ -2105,13 +1509,15 @@ export default function App() {
       }
       setSaveAsTargetFileId(target.id);
     },
-    [activeFile, notify]
+    [notify]
   );
 
-  // Save current file (untitled files automatically route to Save As...)
   const handleSaveCurrent = useCallback(
     (targetOverride?: CloudFile) => {
-      const candidate = targetOverride || activeFile;
+      const candidate =
+        targetOverride ||
+        filesRef.current.find(f => f.id === activeTabIdRef.current && !f.isDirectory) ||
+        null;
       if (!candidate) return;
       const latestRecord = filesRef.current.find(f => f.id === candidate.id) || candidate;
 
@@ -2119,24 +1525,21 @@ export default function App() {
         notify('Wait for file content to finish loading before saving.');
         return;
       }
-
       if (latestRecord.isUntitled) {
         setSaveAsTargetFileId(latestRecord.id);
         return;
       }
-
       if (isReadOnly || !canSave) {
         notify('Workspace is in read-only mode (saving disabled)');
         return;
       }
 
       const freshContent = latestContentByIdRef.current[latestRecord.id] ?? latestRecord.content;
-      saveCloudFile({ ...latestRecord, content: freshContent });
+      void saveCloudFile({ ...latestRecord, content: freshContent });
     },
-    [activeFile, isReadOnly, canSave, saveCloudFile, notify]
+    [isReadOnly, canSave, saveCloudFile, notify]
   );
 
-  // Save all dirty files (saving cloud-backed files immediately, and prompting Save As for untitled files)
   const handleSaveAll = useCallback(() => {
     if (isReadOnly || !canSave) {
       notify('Workspace is in read-only mode (saving disabled)');
@@ -2145,23 +1548,27 @@ export default function App() {
     const dirtyCloudFiles = filesRef.current
       .filter(f => !f.isDirectory && f.isDirty && !f.isUntitled)
       .map(f => ({ ...f, content: latestContentByIdRef.current[f.id] ?? f.content }));
-    const firstDirtyUntitled = filesRef.current.find(
-      f => !f.isDirectory && f.isDirty && f.isUntitled
-    );
+    const dirtyUntitled = filesRef.current.filter(f => !f.isDirectory && f.isDirty && f.isUntitled);
 
     if (dirtyCloudFiles.length > 0) {
-      saveAllCloudFiles(dirtyCloudFiles);
+      void saveAllCloudFiles(dirtyCloudFiles);
       notify(`Saving ${dirtyCloudFiles.length} file${dirtyCloudFiles.length === 1 ? '' : 's'}...`);
     }
 
-    if (firstDirtyUntitled) {
-      setSaveAsTargetFileId(firstDirtyUntitled.id);
+    if (dirtyUntitled.length > 0) {
+      const nextPromptId = tabHistoryRef.current.enqueueSaveAsPrompt(
+        dirtyUntitled.map(f => f.id),
+        false
+      );
+      if (nextPromptId) {
+        commitActiveTabId(nextPromptId);
+        setSaveAsTargetFileId(nextPromptId);
+      }
     } else if (dirtyCloudFiles.length === 0) {
       notify('All files are up-to-date');
     }
-  }, [isReadOnly, canSave, saveAllCloudFiles, notify]);
+  }, [isReadOnly, canSave, saveAllCloudFiles, commitActiveTabId, notify]);
 
-  // Confirm actions from UnsavedChangesModal
   const handleUnsavedDiscardAndClose = useCallback(() => {
     if (!pendingCloseRequest) return;
     const ids = pendingCloseRequest.targetFileIds;
@@ -2185,21 +1592,27 @@ export default function App() {
       .map(f => ({ ...f, content: latestContentByIdRef.current[f.id] ?? f.content }));
     const dirtyUntitled = req.dirtyFiles.filter(f => f.isUntitled);
 
-    dirtyCloud.forEach(f => pendingSaveThenCloseIdsRef.current.add(f.id));
-    dirtyUntitled.forEach(f => pendingSaveThenCloseIdsRef.current.add(f.id));
+    dirtyCloud.forEach(f => tabHistoryRef.current.markPendingSaveThenClose(f.id));
 
     if (dirtyCloud.length > 0) {
       if (extensionStatus !== 'connected' || isReadOnly || !canSave) {
-        dirtyCloud.forEach(f => pendingSaveThenCloseIdsRef.current.delete(f.id));
+        dirtyCloud.forEach(f => tabHistoryRef.current.clearPendingSaveThenClose(f.id));
         notify('Cannot save cloud files while disconnected or read-only.');
       } else {
-        saveAllCloudFiles(dirtyCloud);
+        void saveAllCloudFiles(dirtyCloud);
       }
     }
 
     if (dirtyUntitled.length > 0) {
-      setActiveTabId(dirtyUntitled[0].id);
-      setSaveAsTargetFileId(dirtyUntitled[0].id);
+      // Queue ALL dirty untitled tabs sequentially so none are stranded after the first saves
+      const firstPromptId = tabHistoryRef.current.enqueueSaveAsPrompt(
+        dirtyUntitled.map(f => f.id),
+        true
+      );
+      if (firstPromptId) {
+        commitActiveTabId(firstPromptId);
+        setSaveAsTargetFileId(firstPromptId);
+      }
     }
   }, [
     pendingCloseRequest,
@@ -2208,53 +1621,10 @@ export default function App() {
     isReadOnly,
     canSave,
     saveAllCloudFiles,
+    commitActiveTabId,
     notify,
   ]);
 
-  // Helper: ensure missing directory nodes along a saved path exist in the Explorer tree
-  const ensureFolderNodesInTree = useCallback(
-    (
-      list: CloudFile[],
-      parentFolderPath: string,
-      targetProvider: CloudProvider,
-      driveRootFlag: boolean
-    ): CloudFile[] => {
-      const cleanParent = parentFolderPath.replace(/^\/+|\/+$/g, '');
-      if (!cleanParent) return list;
-      const parts = cleanParent.split('/').filter(Boolean);
-      const next = [...list];
-      let accum = '';
-      for (const part of parts) {
-        accum = accum ? `${accum}/${part}` : part;
-        const exists = next.some(
-          item =>
-            item.isDirectory &&
-            item.path === accum &&
-            (!item.cloudProvider || item.cloudProvider === targetProvider)
-        );
-        if (!exists) {
-          const parentOfFolder = accum.includes('/') ? accum.slice(0, accum.lastIndexOf('/')) : '';
-          next.push({
-            id: `dir-${targetProvider}-${accum}`,
-            name: part,
-            path: accum,
-            parentRelativePath: parentOfFolder,
-            content: '',
-            contentLoaded: true,
-            childrenLoaded: true,
-            driveRoot: driveRootFlag,
-            isDirectory: true,
-            cloudProvider: targetProvider,
-            lastModified: new Date().toLocaleTimeString(),
-          });
-        }
-      }
-      return next;
-    },
-    []
-  );
-
-  // Execute cloud save from SaveAsModal (promotes untitled files OR creates a second tab on Save As...)
   const handleConfirmSaveToCloud = useCallback(
     async ({
       sourceFile,
@@ -2274,7 +1644,6 @@ export default function App() {
         }
       }
 
-      // v1.6 create-only clash guard: send expectedRevision: "NONE" when creating a brand-new path
       const expectedRevision =
         !isOverwrite && handshakeInfo?.capabilities?.expectedRevision !== false
           ? 'NONE'
@@ -2285,221 +1654,114 @@ export default function App() {
         driveRoot,
         relativePath,
         existingFileId,
-        mimeType: inferMimeType(relativePath),
+        mimeType: fileSystemService.inferMimeType(relativePath),
         contentType: isBinary ? 'binary' : 'text',
         encoding: isBinary ? 'base64' : 'utf-8',
         content: contentToSend,
         expectedRevision,
       });
 
-      const resolvedProvider = res.provider || provider;
-      const resolvedPath = (res.relativePath || relativePath).replace(/^\/+|\/+$/g, '');
-      const resolvedName =
-        res.filename || resolvedPath.split('/').pop() || sourceFile.name;
-      const resolvedParent = resolvedPath.includes('/')
-        ? resolvedPath.slice(0, resolvedPath.lastIndexOf('/'))
-        : '';
-      const resolvedMime = inferMimeType(resolvedName);
-      const timeLabel = res.modifiedMs
-        ? new Date(res.modifiedMs).toLocaleTimeString()
-        : new Date().toLocaleTimeString();
+      // Pure synchronous calculation eliminates React 19 updater side-effect bugs
+      const outcome = workspaceFileController.applySaveAsResult(filesRef.current, {
+        sourceFile,
+        provider,
+        driveRoot,
+        relativePath,
+        freshContent,
+        isBinary,
+        res,
+        selectedDrive: selectedDriveRef.current,
+      });
 
-      const wasUntitled = Boolean(sourceFile.isUntitled);
-      const isSameExistingFile =
-        !wasUntitled &&
-        resolvedProvider === sourceFile.cloudProvider &&
-        resolvedPath === sourceFile.path;
+      latestContentByIdRef.current[outcome.activatedFileId] = freshContent;
+      filesRef.current = outcome.nextFiles;
+      setFiles(outcome.nextFiles);
+      lastCompletedSaveAsIdRef.current = sourceFile.id;
 
-      if (wasUntitled || isSameExistingFile) {
-        const belongsToActiveExplorer =
-          !selectedDrive || selectedDrive === 'all' || resolvedProvider === selectedDrive;
-        setFiles(prev => {
-          const updated = prev.map(f =>
-            f.id === sourceFile.id
-              ? {
-                  ...f,
-                  isUntitled: false,
-                  hiddenFromExplorer: !belongsToActiveExplorer,
-                  cloudProvider: resolvedProvider,
-                  driveRoot,
-                  cloudFileId: res.fileId ?? f.cloudFileId,
-                  parentId: res.parentFolderId ?? f.parentId,
-                  parentRelativePath: resolvedParent,
-                  name: resolvedName,
-                  path: resolvedPath,
-                  mimeType: resolvedMime,
-                  content: freshContent,
-                  revision: res.revision ?? f.revision,
-                  externalChange: null,
-                  size: res.sizeBytes ?? f.size,
-                  modifiedMs: res.modifiedMs ?? Date.now(),
-                  lastModified: timeLabel,
-                  isDirty: false,
-                }
-              : f
-          );
-          return ensureFolderNodesInTree(updated, resolvedParent, resolvedProvider, driveRoot);
-        });
-
-        if (pendingSaveThenCloseIdsRef.current.has(sourceFile.id)) {
-          pendingSaveThenCloseIdsRef.current.delete(sourceFile.id);
+      if (outcome.promotedInPlace) {
+        if (tabHistoryRef.current.hasPendingSaveThenClose(sourceFile.id)) {
+          tabHistoryRef.current.clearPendingSaveThenClose(sourceFile.id);
           executeCloseTabs([sourceFile.id], false);
         } else {
-          setOpenTabs(prev =>
+          commitOpenTabs(prev =>
             prev.map(t =>
               t.fileId === sourceFile.id
-                ? { ...t, path: resolvedPath, title: resolvedName, isDirty: false }
+                ? { ...t, path: outcome.resolvedPath, title: outcome.resolvedName, isDirty: false }
                 : t
             )
           );
         }
-
         setSelectedFolder({
-          provider: resolvedProvider,
-          path: resolvedParent,
+          provider: outcome.resolvedProvider,
+          path: outcome.resolvedParent,
           folderId: res.parentFolderId,
         });
-
-        notify(`Saved ${resolvedPath} to ${resolvedProvider}`);
+        notify(`Saved ${outcome.resolvedPath} to ${outcome.resolvedProvider}`);
         return true;
       }
 
-      // Existing file Save As to a different filename/folder/drive -> add a second tab!
-      const newFileId = res.fileId
-        ? `${resolvedProvider}:${String(res.fileId)}`
-        : `h2-${resolvedProvider}-${resolvedPath}-${Date.now()}`;
-
-      const belongsToActiveExplorerCopy =
-        !selectedDrive || selectedDrive === 'all' || resolvedProvider === selectedDrive;
-      let finalIdToActivate = newFileId;
-      setFiles(prev => {
-        const existingMatch = prev.find(
-          f =>
-            !f.isDirectory &&
-            !f.isUntitled &&
-            f.cloudProvider === resolvedProvider &&
-            f.path === resolvedPath
-        );
-        if (existingMatch) {
-          finalIdToActivate = existingMatch.id;
-        }
-
-        const nextList = existingMatch
-          ? prev.map(f =>
-              f.id === existingMatch.id
-                ? {
-                    ...f,
-                    hiddenFromExplorer: !belongsToActiveExplorerCopy,
-                    cloudFileId: res.fileId ?? f.cloudFileId,
-                    parentId: res.parentFolderId ?? f.parentId,
-                    parentRelativePath: resolvedParent,
-                    name: resolvedName,
-                    path: resolvedPath,
-                    mimeType: resolvedMime,
-                    content: freshContent,
-                    revision: res.revision ?? f.revision,
-                    externalChange: null,
-                    contentLoaded: true,
-                    externalVersion: (f.externalVersion ?? 0) + 1,
-                    size: res.sizeBytes ?? f.size,
-                    modifiedMs: res.modifiedMs ?? Date.now(),
-                    lastModified: timeLabel,
-                    isDirty: false,
-                  }
-                : f
-            )
-          : [
-              ...prev,
-              {
-                id: newFileId,
-                cloudFileId: res.fileId,
-                parentId: res.parentFolderId,
-                parentRelativePath: resolvedParent,
-                name: resolvedName,
-                path: resolvedPath,
-                content: freshContent,
-                revision: res.revision,
-                externalChange: null,
-                externalVersion: 1,
-                contentLoaded: true,
-                driveRoot,
-                isDirectory: false,
-                isUntitled: false,
-                hiddenFromExplorer: !belongsToActiveExplorerCopy,
-                cloudProvider: resolvedProvider,
-                mimeType: resolvedMime,
-                contentType: isBinary ? ('binary' as const) : ('text' as const),
-                encoding: isBinary ? ('base64' as const) : ('utf-8' as const),
-                size: res.sizeBytes,
-                modifiedMs: res.modifiedMs ?? Date.now(),
-                lastModified: timeLabel,
-                isDirty: false,
-              },
-            ];
-
-        latestContentByIdRef.current[existingMatch ? existingMatch.id : newFileId] = freshContent;
-        return ensureFolderNodesInTree(nextList, resolvedParent, resolvedProvider, driveRoot);
-      });
-
-      setOpenTabs(prev => {
-        const alreadyOpen = prev.some(t => t.fileId === finalIdToActivate);
+      commitOpenTabs(prev => {
+        const alreadyOpen = prev.some(t => t.fileId === outcome.activatedFileId);
         if (alreadyOpen) {
           return prev.map(t =>
-            t.fileId === finalIdToActivate
-              ? { ...t, path: resolvedPath, title: resolvedName, isDirty: false }
+            t.fileId === outcome.activatedFileId
+              ? { ...t, path: outcome.resolvedPath, title: outcome.resolvedName, isDirty: false }
               : t
           );
         }
         return [
           ...prev,
           {
-            fileId: finalIdToActivate,
-            path: resolvedPath,
-            title: resolvedName,
+            fileId: outcome.activatedFileId,
+            path: outcome.resolvedPath,
+            title: outcome.resolvedName,
             previewMode: 'split',
           },
         ];
       });
-      setActiveTabId(finalIdToActivate);
-      notify(`Saved copy as ${resolvedPath} (${resolvedProvider})`);
+      commitActiveTabId(outcome.activatedFileId);
+      notify(`Saved copy as ${outcome.resolvedPath} (${outcome.resolvedProvider})`);
       return true;
     },
     [
       handshakeInfo?.capabilities?.expectedRevision,
-      selectedDrive,
       saveAsCloudFile,
-      ensureFolderNodesInTree,
       executeCloseTabs,
+      commitOpenTabs,
+      commitActiveTabId,
       notify,
     ]
   );
 
-  // Local download fallback inside SaveAsModal when offline or read-only
+  const handleCloseSaveAsModal = useCallback(() => {
+    const closingId = saveAsTargetFileId;
+    if (!closingId) {
+      setSaveAsTargetFileId(null);
+      return;
+    }
+
+    const wasCompleted = lastCompletedSaveAsIdRef.current === closingId;
+    lastCompletedSaveAsIdRef.current = null;
+    const nextQueuedId = tabHistoryRef.current.advanceSaveAsQueue(closingId, !wasCompleted);
+
+    if (nextQueuedId && filesRef.current.some(f => f.id === nextQueuedId && !f.isDirectory)) {
+      commitActiveTabId(nextQueuedId);
+      setSaveAsTargetFileId(nextQueuedId);
+      return;
+    }
+    setSaveAsTargetFileId(null);
+  }, [saveAsTargetFileId, commitActiveTabId]);
+
   const handleDownloadLocalFallback = useCallback(
     (sourceFile: CloudFile, downloadFilename: string) => {
       const freshContent = latestContentByIdRef.current[sourceFile.id] ?? sourceFile.content;
-      const mime = inferMimeType(downloadFilename);
-      const isBinaryPayload =
-        Boolean(sourceFile.isBinary) ||
-        sourceFile.encoding === 'base64' ||
-        isKnownBinaryExtension(downloadFilename);
-
-      const blob = isBinaryPayload
-        ? base64ToBlob(sourceFile.binaryUrl || freshContent, mime) || new Blob([freshContent], { type: mime })
-        : new Blob([freshContent], { type: mime });
-
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = downloadFilename;
-      link.click();
-      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      workspaceFileController.downloadFileToDisk(sourceFile, freshContent, downloadFilename);
       notify(`Downloaded ${downloadFilename} to computer`);
     },
     [notify]
   );
 
-  // Create new file
+  // Create file / folder / delete / rename / move handlers (read filesRef to avoid keystroke churn)
   const handleCreateFile = useCallback(
     (rawPath: string, content = '') => {
       if (isReadOnly || !canCreateFiles) {
@@ -2507,57 +1769,60 @@ export default function App() {
         return;
       }
 
-      const cleanPath = rawPath.replace(/^\/+|\/+$/g, '');
-      if (!cleanPath) return;
-
-      const parts = cleanPath.split('/');
-      const name = parts[parts.length - 1];
-      const parentRelativePath = parts.slice(0, -1).join('/');
       const targetProvider =
-        selectedDrive && selectedDrive !== 'all' ? selectedDrive : cloudProvider;
+        selectedDriveRef.current && selectedDriveRef.current !== 'all'
+          ? selectedDriveRef.current
+          : cloudProviderRef.current;
 
-      const newFile: CloudFile = {
-        id: `file-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        name,
-        path: cleanPath,
-        parentRelativePath,
+      const { nextFiles, createdFile, existingDuplicate } = workspaceFileController.createLocalFile(
+        filesRef.current,
+        rawPath,
         content,
-        contentLoaded: true,
-        driveRoot: Boolean(handshakeInfo?.driveRootActive),
-        mimeType: inferMimeType(name),
-        contentType: 'text',
-        encoding: 'utf-8',
-        cloudProvider: targetProvider,
-        lastModified: new Date().toLocaleTimeString(),
-        isDirty: extensionStatus !== 'connected',
-      };
+        targetProvider,
+        Boolean(handshakeInfo?.driveRootActive),
+        extensionStatus === 'connected'
+      );
 
-      setFiles(prev => [...prev, newFile]);
-      setOpenTabs(prev => [
+      if (existingDuplicate) {
+        handleSelectFile(existingDuplicate.id);
+        notify(`"${existingDuplicate.path}" already exists — opened existing file.`);
+        return;
+      }
+      if (!createdFile) return;
+
+      latestContentByIdRef.current[createdFile.id] = content;
+      filesRef.current = nextFiles;
+      setFiles(nextFiles);
+      commitOpenTabs(prev => [
         ...prev,
-        { fileId: newFile.id, path: newFile.path, title: newFile.name, previewMode: 'split' },
+        {
+          fileId: createdFile.id,
+          path: createdFile.path,
+          title: createdFile.name,
+          previewMode: 'split',
+        },
       ]);
-      setActiveTabId(newFile.id);
+      commitActiveTabId(createdFile.id);
 
       if (extensionStatus === 'connected') {
-        saveCloudFile(newFile);
+        void saveCloudFile(createdFile);
       } else {
-        notify(`Created ${cleanPath}`);
+        notify(`Created ${createdFile.path}`);
       }
     },
     [
       isReadOnly,
       canCreateFiles,
-      selectedDrive,
-      cloudProvider,
       handshakeInfo?.driveRootActive,
       extensionStatus,
+      handleSelectFile,
+      commitOpenTabs,
+      commitActiveTabId,
       saveCloudFile,
       notify,
     ]
   );
 
-  // Create directory entry via H2_CREATE_FOLDER_REQ when connected (or locally when disconnected)
   const handleCreateFolder = useCallback(
     (rawFolderPath: string, parentFolderId?: string, parentProvider?: CloudProvider) => {
       if (isReadOnly || !canCreateFolders) {
@@ -2565,14 +1830,13 @@ export default function App() {
         return;
       }
 
-      const cleanPath = rawFolderPath.replace(/^\/+|\/+$/g, '');
+      const cleanPath = fileSystemService.normalizeRelativePath(rawFolderPath);
       if (!cleanPath) return;
 
-      const parts = cleanPath.split('/');
-      const folderName = parts[parts.length - 1];
-      const parentRelativePath = parts.slice(0, -1).join('/');
+      const folderName = fileSystemService.getBaseName(cleanPath);
+      const parentRelativePath = fileSystemService.getParentPath(cleanPath);
       const parentMatch = parentRelativePath
-        ? files.find(f => f.isDirectory && f.path === parentRelativePath)
+        ? filesRef.current.find(f => f.isDirectory && f.path === parentRelativePath)
         : undefined;
       const resolvedParentFolderId = parentFolderId ?? parentMatch?.folderId;
       const targetProvider =
@@ -2580,14 +1844,14 @@ export default function App() {
           ? parentProvider
           : parentMatch?.cloudProvider && parentMatch.cloudProvider !== 'all'
             ? parentMatch.cloudProvider
-            : selectedDrive && selectedDrive !== 'all'
-              ? selectedDrive
-              : cloudProvider !== 'all'
-                ? cloudProvider
+            : selectedDriveRef.current && selectedDriveRef.current !== 'all'
+              ? selectedDriveRef.current
+              : cloudProviderRef.current !== 'all'
+                ? cloudProviderRef.current
                 : connectedDrives[0] || 'pcloud';
 
       if (extensionStatus === 'connected') {
-        createCloudFolder({
+        void createCloudFolder({
           provider: targetProvider,
           driveRoot: Boolean(handshakeInfo?.driveRootActive),
           relativePath: cleanPath,
@@ -2598,42 +1862,28 @@ export default function App() {
         return;
       }
 
-      setFiles(prev => {
-        if (prev.some(item => item.isDirectory && item.path === cleanPath)) {
-          return prev;
-        }
-        const newFolder: CloudFile = {
-          id: `dir-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-          name: folderName,
-          path: cleanPath,
-          parentRelativePath,
-          content: '',
-          contentLoaded: true,
-          childrenLoaded: true,
-          driveRoot: Boolean(handshakeInfo?.driveRootActive),
-          isDirectory: true,
-          cloudProvider: targetProvider,
-          lastModified: new Date().toLocaleTimeString(),
-        };
-        return [...prev, newFolder];
-      });
+      commitFiles(prev =>
+        workspaceFileController.applyOfflineFolderCreation(
+          prev,
+          cleanPath,
+          targetProvider,
+          Boolean(handshakeInfo?.driveRootActive)
+        )
+      );
       notify(`Created folder ${cleanPath}`);
     },
     [
       isReadOnly,
       canCreateFolders,
-      files,
-      selectedDrive,
-      cloudProvider,
       connectedDrives,
       extensionStatus,
       handshakeInfo?.driveRootActive,
       createCloudFolder,
+      commitFiles,
       notify,
     ]
   );
 
-  // Delete file
   const handleDeleteFile = useCallback(
     (fileId: string) => {
       if (isReadOnly || !canDeleteFiles) {
@@ -2641,11 +1891,11 @@ export default function App() {
         return;
       }
 
-      const target = files.find(f => f.id === fileId && !f.isDirectory);
+      const target = filesRef.current.find(f => f.id === fileId && !f.isDirectory);
       if (!target) return;
 
       if (extensionStatus === 'connected') {
-        deleteCloudItem({
+        void deleteCloudItem({
           provider: target.cloudProvider,
           driveRoot: Boolean(target.driveRoot ?? handshakeInfo?.driveRootActive),
           itemType: 'file',
@@ -2654,34 +1904,23 @@ export default function App() {
           permanent: false,
         });
       } else {
-        // Offline delete: keep open tab intact with hiddenFromExplorer + recovery banner
-        const isOpenInTab = openTabsRef.current.some(t => t.fileId === fileId);
-        if (isOpenInTab) {
-          setFiles(prev =>
-            prev.map(f =>
-              f.id === fileId
-                ? {
-                    ...f,
-                    hiddenFromExplorer: true,
-                    externalChange: {
-                      eventType: 'deleted',
-                      message:
-                        'This file was deleted from the Explorer. You can Save As a copy or close this tab.',
-                    },
-                  }
-                : f
-            )
-          );
-        } else {
-          setFiles(prev => prev.filter(f => f.id !== fileId));
-        }
+        commitFiles(prev =>
+          workspaceFileController.applyOfflineFileDeletion(prev, openTabsRef.current, fileId)
+        );
         notify(`Deleted ${target.path}`);
       }
     },
-    [isReadOnly, canDeleteFiles, files, extensionStatus, handshakeInfo?.driveRootActive, deleteCloudItem, notify]
+    [
+      isReadOnly,
+      canDeleteFiles,
+      extensionStatus,
+      handshakeInfo?.driveRootActive,
+      deleteCloudItem,
+      commitFiles,
+      notify,
+    ]
   );
 
-  // Delete folder & descendants (uses H2_DELETE_FOLDER_REQ when connected)
   const handleDeleteFolder = useCallback(
     (folderPath: string, folderId?: string, folderProvider?: CloudProvider) => {
       if (isReadOnly || !canDeleteFolders) {
@@ -2689,15 +1928,18 @@ export default function App() {
         return;
       }
 
-      const cleanPath = folderPath.replace(/^\/+|\/+$/g, '');
+      const cleanPath = fileSystemService.normalizeRelativePath(folderPath);
       if (!cleanPath) return;
 
       if (extensionStatus === 'connected') {
-        const matchedFolder = files.find(
-          f => f.isDirectory && f.path === cleanPath && (!folderProvider || f.cloudProvider === folderProvider)
+        const matchedFolder = filesRef.current.find(
+          f =>
+            f.isDirectory &&
+            f.path === cleanPath &&
+            (!folderProvider || f.cloudProvider === folderProvider)
         );
-        deleteCloudItem({
-          provider: folderProvider || matchedFolder?.cloudProvider || cloudProvider,
+        void deleteCloudItem({
+          provider: folderProvider || matchedFolder?.cloudProvider || cloudProviderRef.current,
           driveRoot: Boolean(matchedFolder?.driveRoot ?? handshakeInfo?.driveRootActive),
           itemType: 'folder',
           relativePath: cleanPath,
@@ -2705,31 +1947,13 @@ export default function App() {
           permanent: false,
         });
       } else {
-        // Offline folder delete: keep open file tabs inside the folder intact with recovery banner
-        const openFileIds = new Set(
-          openTabsRef.current
-            .filter(t => !t.kind || t.kind === 'file')
-            .map(t => t.fileId)
-        );
-        setFiles(prev =>
-          prev.flatMap(f => {
-            const isMatch = f.path === cleanPath || f.path.startsWith(`${cleanPath}/`);
-            if (!isMatch) return [f];
-            if (!f.isDirectory && openFileIds.has(f.id)) {
-              return [
-                {
-                  ...f,
-                  hiddenFromExplorer: true,
-                  externalChange: {
-                    eventType: 'deleted',
-                    message:
-                      'This file was deleted from the Explorer. You can Save As a copy or close this tab.',
-                  },
-                },
-              ];
-            }
-            return [];
-          })
+        commitFiles(prev =>
+          workspaceFileController.applyOfflineFolderDeletion(
+            prev,
+            openTabsRef.current,
+            cleanPath,
+            folderProvider
+          )
         );
         notify(`Deleted folder ${cleanPath}`);
       }
@@ -2740,26 +1964,24 @@ export default function App() {
       extensionStatus,
       handshakeInfo?.driveRootActive,
       deleteCloudItem,
-      cloudProvider,
-      files,
+      commitFiles,
       notify,
     ]
   );
 
-  // Rename file via H2_MOVE_FILE_REQ (or local collision check/rename when disconnected)
   const handleRenameFile = useCallback(
     (fileId: string, newPath: string) => {
       if (isReadOnly || !canMoveFiles) {
         notify('File rename/move is disabled in read-only mode');
         return;
       }
-      const target = files.find(f => f.id === fileId && !f.isDirectory);
+      const target = filesRef.current.find(f => f.id === fileId && !f.isDirectory);
       if (!target) return;
-      const cleanPath = newPath.replace(/^\/+|\/+$/g, '');
+      const cleanPath = fileSystemService.normalizeRelativePath(newPath);
       if (!cleanPath || cleanPath === target.path) return;
 
       if (extensionStatus === 'connected') {
-        moveCloudItem({
+        void moveCloudItem({
           itemType: 'file',
           provider: target.cloudProvider,
           targetProvider: target.cloudProvider,
@@ -2770,7 +1992,7 @@ export default function App() {
           overwrite: false,
         });
       } else {
-        const collides = files.some(
+        const collides = filesRef.current.some(
           f => f.id !== fileId && f.cloudProvider === target.cloudProvider && f.path === cleanPath
         );
         if (collides) {
@@ -2781,7 +2003,12 @@ export default function App() {
             itemId: target.cloudFileId,
             oldRelativePath: target.path,
             targetRelativePath: cleanPath,
-            suggestedRelativePath: buildUniqueSuggestion(cleanPath, 'file', target.cloudProvider),
+            suggestedRelativePath: workspaceFileController.buildUniqueSuggestion(
+              filesRef.current,
+              cleanPath,
+              'file',
+              target.cloudProvider
+            ),
             errorMessage: `"${cleanPath}" already exists in this workspace.`,
           });
           return;
@@ -2792,47 +2019,49 @@ export default function App() {
           oldPath: target.path,
           newPath: cleanPath,
         });
-        notify(`Renamed to ${cleanPath.split('/').pop() || cleanPath}`);
+        notify(`Renamed to ${fileSystemService.getBaseName(cleanPath) || cleanPath}`);
       }
     },
     [
       isReadOnly,
       canMoveFiles,
-      files,
       extensionStatus,
       handshakeInfo?.driveRootActive,
       moveCloudItem,
-      buildUniqueSuggestion,
       applyLocalMove,
       notify,
     ]
   );
 
-  // Rename or move folder via H2_MOVE_FOLDER_REQ
   const handleRenameFolder = useCallback(
     (folderPath: string, newFolderPath: string, folderId?: string, folderProvider?: CloudProvider) => {
       if (isReadOnly || !canMoveFolders) {
         notify('Folder rename/move is disabled in read-only mode');
         return;
       }
-      const cleanOld = folderPath.replace(/^\/+|\/+$/g, '');
-      const cleanNew = newFolderPath.replace(/^\/+|\/+$/g, '');
+      const cleanOld = fileSystemService.normalizeRelativePath(folderPath);
+      const cleanNew = fileSystemService.normalizeRelativePath(newFolderPath);
       if (!cleanOld || !cleanNew || cleanOld === cleanNew) return;
       if (cleanNew === cleanOld || cleanNew.startsWith(`${cleanOld}/`)) {
         notify('Cannot move a folder inside itself');
         return;
       }
 
-      const matchedFolder = files.find(
-        f => f.isDirectory && f.path === cleanOld && (!folderProvider || f.cloudProvider === folderProvider)
+      const matchedFolder = filesRef.current.find(
+        f =>
+          f.isDirectory &&
+          f.path === cleanOld &&
+          (!folderProvider || f.cloudProvider === folderProvider)
       );
       const resolvedProvider =
         folderProvider ||
         matchedFolder?.cloudProvider ||
-        (selectedDrive && selectedDrive !== 'all' ? selectedDrive : cloudProvider);
+        (selectedDriveRef.current && selectedDriveRef.current !== 'all'
+          ? selectedDriveRef.current
+          : cloudProviderRef.current);
 
       if (extensionStatus === 'connected') {
-        moveCloudItem({
+        void moveCloudItem({
           itemType: 'folder',
           provider: resolvedProvider,
           targetProvider: resolvedProvider,
@@ -2843,7 +2072,7 @@ export default function App() {
           overwrite: false,
         });
       } else {
-        const collides = files.some(
+        const collides = filesRef.current.some(
           f => f.cloudProvider === resolvedProvider && f.path === cleanNew
         );
         if (collides) {
@@ -2854,7 +2083,12 @@ export default function App() {
             itemId: folderId ?? matchedFolder?.folderId,
             oldRelativePath: cleanOld,
             targetRelativePath: cleanNew,
-            suggestedRelativePath: buildUniqueSuggestion(cleanNew, 'folder', resolvedProvider),
+            suggestedRelativePath: workspaceFileController.buildUniqueSuggestion(
+              filesRef.current,
+              cleanNew,
+              'folder',
+              resolvedProvider
+            ),
             errorMessage: `"${cleanNew}" already exists in this workspace.`,
           });
           return;
@@ -2871,19 +2105,14 @@ export default function App() {
     [
       isReadOnly,
       canMoveFolders,
-      files,
-      selectedDrive,
-      cloudProvider,
       extensionStatus,
       handshakeInfo?.driveRootActive,
       moveCloudItem,
-      buildUniqueSuggestion,
       applyLocalMove,
       notify,
     ]
   );
 
-  // Handle drag-and-drop moves in Sidebar (disallows cross-drive drops; uses same-drive native moves)
   const handleMoveItem = useCallback(
     ({
       itemType,
@@ -2905,13 +2134,15 @@ export default function App() {
         return;
       }
       if (sourceProvider && targetProvider && sourceProvider !== targetProvider) {
-        notify(`Cross-drive move blocked: cannot move from ${sourceProvider} to ${targetProvider}.`);
+        notify(
+          `Cross-drive move blocked: cannot move from ${sourceProvider} to ${targetProvider}.`
+        );
         return;
       }
 
-      const cleanSource = sourcePath.replace(/^\/+|\/+$/g, '');
-      const cleanDestFolder = targetFolderPath.replace(/^\/+|\/+$/g, '');
-      const baseName = cleanSource.split('/').pop() || cleanSource;
+      const cleanSource = fileSystemService.normalizeRelativePath(sourcePath);
+      const cleanDestFolder = fileSystemService.normalizeRelativePath(targetFolderPath);
+      const baseName = fileSystemService.getBaseName(cleanSource);
       const targetRelativePath = cleanDestFolder ? `${cleanDestFolder}/${baseName}` : baseName;
       if (!cleanSource || targetRelativePath === cleanSource) return;
 
@@ -2923,16 +2154,17 @@ export default function App() {
         return;
       }
 
-      const sourceItem = files.find(
+      const sourceItem = filesRef.current.find(
         f =>
           Boolean(f.isDirectory) === (itemType === 'folder') &&
           f.path === cleanSource &&
           (!sourceProvider || f.cloudProvider === sourceProvider)
       );
-      const effectiveProvider = sourceProvider || sourceItem?.cloudProvider || cloudProvider;
+      const effectiveProvider =
+        sourceProvider || sourceItem?.cloudProvider || cloudProviderRef.current;
 
       if (extensionStatus === 'connected') {
-        moveCloudItem({
+        void moveCloudItem({
           itemType,
           provider: effectiveProvider,
           targetProvider: effectiveProvider,
@@ -2944,7 +2176,7 @@ export default function App() {
           overwrite: false,
         });
       } else {
-        const collides = files.some(
+        const collides = filesRef.current.some(
           f => f.cloudProvider === effectiveProvider && f.path === targetRelativePath
         );
         if (collides) {
@@ -2952,10 +2184,12 @@ export default function App() {
             itemType,
             provider: effectiveProvider,
             driveRoot: Boolean(sourceItem?.driveRoot),
-            itemId: itemId ?? (itemType === 'folder' ? sourceItem?.folderId : sourceItem?.cloudFileId),
+            itemId:
+              itemId ?? (itemType === 'folder' ? sourceItem?.folderId : sourceItem?.cloudFileId),
             oldRelativePath: cleanSource,
             targetRelativePath,
-            suggestedRelativePath: buildUniqueSuggestion(
+            suggestedRelativePath: workspaceFileController.buildUniqueSuggestion(
+              filesRef.current,
               targetRelativePath,
               itemType,
               effectiveProvider
@@ -2977,25 +2211,21 @@ export default function App() {
       isReadOnly,
       canMoveFolders,
       canMoveFiles,
-      files,
-      cloudProvider,
       extensionStatus,
       handshakeInfo?.driveRootActive,
       moveCloudItem,
-      buildUniqueSuggestion,
       applyLocalMove,
       notify,
     ]
   );
 
-  // Conflict resolution: retry with overwrite: true
   const handleResolveMoveConflictOverwrite = useCallback(() => {
     if (!moveConflict) return;
     const conflict = moveConflict;
     setMoveConflict(null);
 
     if (extensionStatus === 'connected') {
-      moveCloudItem({
+      void moveCloudItem({
         itemType: conflict.itemType,
         provider: conflict.provider,
         targetProvider: conflict.provider,
@@ -3017,12 +2247,11 @@ export default function App() {
     }
   }, [moveConflict, extensionStatus, moveCloudItem, applyLocalMove, notify]);
 
-  // Conflict resolution: move using renamed suggestion
   const handleResolveMoveConflictRename = useCallback(
     (newRelativePath: string) => {
       if (!moveConflict) return;
       const conflict = moveConflict;
-      const cleanNew = newRelativePath.replace(/^\/+|\/+$/g, '');
+      const cleanNew = fileSystemService.normalizeRelativePath(newRelativePath);
       if (!cleanNew || cleanNew === conflict.oldRelativePath) {
         setMoveConflict(null);
         return;
@@ -3030,7 +2259,7 @@ export default function App() {
 
       if (extensionStatus === 'connected') {
         setMoveConflict(null);
-        moveCloudItem({
+        void moveCloudItem({
           itemType: conflict.itemType,
           provider: conflict.provider,
           targetProvider: conflict.provider,
@@ -3042,14 +2271,19 @@ export default function App() {
           overwrite: false,
         });
       } else {
-        const collides = files.some(
+        const collides = filesRef.current.some(
           f => f.cloudProvider === conflict.provider && f.path === cleanNew
         );
         if (collides) {
           setMoveConflict({
             ...conflict,
             targetRelativePath: cleanNew,
-            suggestedRelativePath: buildUniqueSuggestion(cleanNew, conflict.itemType, conflict.provider),
+            suggestedRelativePath: workspaceFileController.buildUniqueSuggestion(
+              filesRef.current,
+              cleanNew,
+              conflict.itemType,
+              conflict.provider
+            ),
             errorMessage: `"${cleanNew}" also already exists.`,
           });
           return;
@@ -3064,10 +2298,10 @@ export default function App() {
         notify(`Moved ${conflict.oldRelativePath} -> ${cleanNew}`);
       }
     },
-    [moveConflict, extensionStatus, moveCloudItem, files, buildUniqueSuggestion, applyLocalMove, notify]
+    [moveConflict, extensionStatus, moveCloudItem, applyLocalMove, notify]
   );
 
-  // Upload files from local disk
+  // Upload files from local disk with maxPayloadBytes guard, uploads/ folder synthesis & error handling
   const handleUploadFiles = useCallback(
     (e: React.ChangeEvent<HTMLInputElement>) => {
       if (isReadOnly || !canCreateFiles) {
@@ -3078,86 +2312,119 @@ export default function App() {
       if (!fileList || fileList.length === 0) return;
 
       const targetProvider =
-        selectedDrive && selectedDrive !== 'all' ? selectedDrive : cloudProvider;
+        selectedDriveRef.current && selectedDriveRef.current !== 'all'
+          ? selectedDriveRef.current
+          : cloudProviderRef.current;
+      const maxBytes =
+        handshakeInfo?.capabilities?.maxPayloadBytes ?? H2_DEFAULT_MAX_PAYLOAD_BYTES;
+
+      let acceptedCount = 0;
 
       Array.from(fileList).forEach(f => {
+        if (f.size > maxBytes) {
+          notify(
+            `Skipped "${f.name}" (${fileSystemService.formatFileSize(f.size)}) — exceeds ${fileSystemService.formatFileSize(maxBytes)} limit.`
+          );
+          return;
+        }
+        acceptedCount += 1;
+
         const isImg = f.type.startsWith('image/') && !f.type.includes('svg');
         const isVid = f.type.startsWith('video/');
-        const isAud = f.type.startsWith('audio/') || isAudioFile(f.name, f.type);
-        const isPdf = isPdfFile(f.name, f.type);
-        const isBinaryUpload = isImg || isVid || isAud || isPdf || isKnownBinaryExtension(f.name);
-        const resolvedMime = f.type || inferMimeType(f.name);
-        const targetPath = `uploads/${f.name}`;
+        const isAud = f.type.startsWith('audio/') || fileSystemService.isAudioFile(f.name, f.type);
+        const isPdf = fileSystemService.isPdfFile(f.name, f.type);
+        const isBinaryUpload =
+          isImg || isVid || isAud || isPdf || fileSystemService.isKnownBinaryExtension(f.name);
+        const resolvedMime = f.type || fileSystemService.inferMimeType(f.name);
+
+        const reader = new FileReader();
+        reader.onerror = () => {
+          notify(`Failed to read uploaded file "${f.name}".`);
+        };
 
         if (isBinaryUpload) {
-          const reader = new FileReader();
           reader.onload = evt => {
             const dataUrl = (evt.target?.result as string) || '';
             const commaIdx = dataUrl.indexOf(',');
             const base64Content = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : '';
-            const newFile: CloudFile = {
-              id: `upload-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-              name: f.name,
-              path: targetPath,
-              parentRelativePath: 'uploads',
-              content: base64Content,
-              contentLoaded: true,
-              driveRoot: Boolean(handshakeInfo?.driveRootActive),
-              isBinary: true,
-              contentType: 'binary',
-              encoding: 'base64',
-              binaryUrl: dataUrl,
-              mimeType: resolvedMime,
-              size: f.size,
-              cloudProvider: targetProvider,
-              lastModified: new Date().toLocaleTimeString(),
-              isDirty: true,
-            };
-            setFiles(prev => [...prev, newFile]);
-            setOpenTabs(prev => [
+            const { nextFiles, createdFile } = workspaceFileController.createUploadedFile(
+              filesRef.current,
+              {
+                filename: f.name,
+                content: base64Content,
+                mimeType: resolvedMime,
+                sizeBytes: f.size,
+                isBinary: true,
+                binaryUrl: dataUrl,
+                targetProvider,
+                driveRoot: Boolean(handshakeInfo?.driveRootActive),
+              }
+            );
+            latestContentByIdRef.current[createdFile.id] = base64Content;
+            filesRef.current = nextFiles;
+            setFiles(nextFiles);
+            commitOpenTabs(prev => [
               ...prev,
-              { fileId: newFile.id, path: newFile.path, title: newFile.name, previewMode: 'code' },
+              {
+                fileId: createdFile.id,
+                path: createdFile.path,
+                title: createdFile.name,
+                previewMode: 'code',
+              },
             ]);
-            setActiveTabId(newFile.id);
+            commitActiveTabId(createdFile.id);
           };
           reader.readAsDataURL(f);
         } else {
-          const reader = new FileReader();
           reader.onload = evt => {
             const text = (evt.target?.result as string) || '';
-            const newFile: CloudFile = {
-              id: `upload-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-              name: f.name,
-              path: targetPath,
-              parentRelativePath: 'uploads',
-              content: text,
-              contentLoaded: true,
-              driveRoot: Boolean(handshakeInfo?.driveRootActive),
-              contentType: 'text',
-              encoding: 'utf-8',
-              mimeType: resolvedMime,
-              size: f.size,
-              cloudProvider: targetProvider,
-              lastModified: new Date().toLocaleTimeString(),
-              isDirty: true,
-            };
-            setFiles(prev => [...prev, newFile]);
-            setOpenTabs(prev => [
+            const { nextFiles, createdFile } = workspaceFileController.createUploadedFile(
+              filesRef.current,
+              {
+                filename: f.name,
+                content: text,
+                mimeType: resolvedMime,
+                sizeBytes: f.size,
+                isBinary: false,
+                targetProvider,
+                driveRoot: Boolean(handshakeInfo?.driveRootActive),
+              }
+            );
+            latestContentByIdRef.current[createdFile.id] = text;
+            filesRef.current = nextFiles;
+            setFiles(nextFiles);
+            commitOpenTabs(prev => [
               ...prev,
-              { fileId: newFile.id, path: newFile.path, title: newFile.name, previewMode: 'split' },
+              {
+                fileId: createdFile.id,
+                path: createdFile.path,
+                title: createdFile.name,
+                previewMode: 'split',
+              },
             ]);
-            setActiveTabId(newFile.id);
+            commitActiveTabId(createdFile.id);
           };
           reader.readAsText(f);
         }
       });
 
-      notify(`Imported ${fileList.length} files`);
+      if (acceptedCount > 0) {
+        notify(`Imported ${acceptedCount} file${acceptedCount === 1 ? '' : 's'}`);
+      }
       e.target.value = '';
     },
-    [isReadOnly, canCreateFiles, selectedDrive, cloudProvider, handshakeInfo?.driveRootActive, notify]
+    [
+      isReadOnly,
+      canCreateFiles,
+      handshakeInfo?.capabilities?.maxPayloadBytes,
+      handshakeInfo?.driveRootActive,
+      commitOpenTabs,
+      commitActiveTabId,
+      notify,
+    ]
   );
 
+  // Palette & Explorer folder triggers
   const openQuickOpen = useCallback(() => {
     setPaletteInitialMode('files');
     setIsPaletteOpen(true);
@@ -3176,153 +2443,95 @@ export default function App() {
     [updateSettings]
   );
 
-  // Active shortcut dispatch table derived from system defaults + user customShortcuts overrides
-  const shortcutDispatchTable = useMemo(
-    () => buildActiveDispatchTable(settings.customShortcuts),
-    [settings.customShortcuts]
-  );
-
-  const clearPendingChord = useCallback(() => {
-    if (chordTimerRef.current !== null) {
-      window.clearTimeout(chordTimerRef.current);
-      chordTimerRef.current = null;
-    }
-    pendingChordRef.current = null;
-    setPendingChord(null);
-  }, []);
-
-  // Central command executor invoked by both single-key shortcuts and two-key chords
-  const executeShortcutCommand = useCallback(
-    (commandId: ShortcutCommandId) => {
-      switch (commandId) {
-        case 'file.newText':
-        case 'file.newTab':
-          handleNewTextFile();
-          break;
-        case 'file.newMarkdown':
-          handleNewMarkdownFile();
-          break;
-        case 'file.closeTab':
-          if (activeTabId) handleCloseTab(activeTabId);
-          break;
-        case 'file.closeAllTabs':
-          handleCloseAllTabs();
-          break;
-        case 'file.undoCloseTab':
-          handleUndoCloseTab();
-          break;
-        case 'file.open':
-          setIsOpenFileModalOpen(true);
-          break;
-        case 'file.quickOpen':
-          openQuickOpen();
-          break;
-        case 'file.openDrive.pcloud':
-          handleOpenDriveFromMenu('pcloud');
-          break;
-        case 'file.openDrive.gdrive':
-          handleOpenDriveFromMenu('gdrive');
-          break;
-        case 'file.openDrive.dropbox':
-          handleOpenDriveFromMenu('dropbox');
-          break;
-        case 'file.openDrive.local':
-          handleOpenDriveFromMenu('local');
-          break;
-        case 'file.save':
-          handleSaveCurrent();
-          break;
-        case 'file.saveAs':
-          handleOpenSaveAs();
-          break;
-        case 'file.saveAll':
-          handleSaveAll();
-          break;
-        case 'edit.undo':
-          void handleEditAction('undo');
-          break;
-        case 'edit.redo':
-          void handleEditAction('redo');
-          break;
-        case 'edit.cut':
-          void handleEditAction('cut');
-          break;
-        case 'edit.copy':
-          void handleEditAction('copy');
-          break;
-        case 'edit.paste':
-          void handleEditAction('paste');
-          break;
-        case 'edit.selectAll':
-          void handleEditAction('selectAll');
-          break;
-        case 'edit.invertSelection':
-          void handleEditAction('invertSelection');
-          break;
-        case 'edit.preferences':
-          handleOpenPreferences();
-          break;
-        case 'view.refresh':
-          handleViewRefresh();
-          break;
-        case 'view.toggleSidebar':
-          updateSettings({ sidebarOpen: !isSidebarOpen });
-          break;
-        case 'view.searchWorkspace':
-          setIsSearchOpen(true);
-          break;
-        case 'view.toggleWordWrap':
-          updateSettings({ wordWrap: !wordWrap });
-          break;
-        case 'view.toggleMinimap':
-          updateSettings({ minimap: !minimap });
-          break;
-        case 'view.systemShortcuts':
-          handleOpenSystemShortcuts();
-          break;
-        case 'view.customShortcuts':
-          handleOpenCustomShortcuts();
-          break;
-        case 'view.commandPalette':
-          openCommandPalette();
-          break;
-        case 'go.nextTab':
-          handleNextTab();
-          break;
-        case 'go.previousTab':
-          handlePreviousTab();
-          break;
-        case 'go.moveLineDown':
-          handleMoveLineDown();
-          break;
-        case 'go.moveLineUp':
-          handleMoveLineUp();
-          break;
-        case 'go.goToLine':
-          handleGoToLine();
-          break;
-        case 'bridge.status':
-          handleOpenBridgeStatus();
-          break;
-        case 'bridge.interactionsLog':
-          handleOpenBridgeDebugger();
-          break;
-        case 'help.bridgeDocs':
-          setIsShortcutsOpen(true);
-          break;
-        case 'help.about':
-          setIsAboutOpen(true);
-          break;
-      }
-    },
+  // Unified Command Registry context shared by both Command Palette and global keyboard shortcuts
+  const commandContext = useMemo<CommandRegistryContext>(
+    () => ({
+      activeTabId,
+      activeFile,
+      openTabsCount: openTabs.length,
+      closedTabsCount,
+      dirtyFilesCount,
+      hasActiveTextEditor,
+      isSaving,
+      isReadOnly,
+      canSave,
+      extensionStatus,
+      isSidebarOpen,
+      wordWrap,
+      minimap,
+      colorMode: settings.colorMode,
+      customShortcuts: settings.customShortcuts,
+      onNewTextFile: handleNewTextFile,
+      onNewMarkdownFile: handleNewMarkdownFile,
+      onCloseTab: id => handleCloseTab(id),
+      onCloseAllTabs: handleCloseAllTabs,
+      onUndoCloseTab: handleUndoCloseTab,
+      onOpenCloudFileModal: () => setIsOpenFileModalOpen(true),
+      onOpenQuickOpen: openQuickOpen,
+      onOpenCommandPalette: openCommandPalette,
+      onOpenDrive: handleOpenDriveFromMenu,
+      onSaveCurrent: () => handleSaveCurrent(),
+      onOpenSaveAs: () => handleOpenSaveAs(),
+      onSaveAll: handleSaveAll,
+      onEditAction: action => {
+        void handleEditAction(action);
+      },
+      onOpenPreferences: handleOpenPreferences,
+      onViewRefresh: handleViewRefresh,
+      onToggleSidebar: () => updateSettings({ sidebarOpen: !isSidebarOpen }),
+      onOpenSearch: () => setIsSearchOpen(true),
+      onToggleWordWrap: () => updateSettings({ wordWrap: !wordWrap }),
+      onToggleMinimap: () => updateSettings({ minimap: !minimap }),
+      onOpenSystemShortcuts: handleOpenSystemShortcuts,
+      onOpenCustomShortcuts: handleOpenCustomShortcuts,
+      onSidebarFolderAction: triggerSidebarFolderAction,
+      onNextTab: handleNextTab,
+      onPreviousTab: handlePreviousTab,
+      onMoveLineDown: handleMoveLineDown,
+      onMoveLineUp: handleMoveLineUp,
+      onGoToLine: handleGoToLine,
+      onOpenBridgeStatus: handleOpenBridgeStatus,
+      onOpenBridgeDebugger: handleOpenBridgeDebugger,
+      onConnectBridge: () => {
+        void startBridge();
+      },
+      onDisconnectBridge: stopBridge,
+      onSetColorMode: mode => {
+        setColorMode(mode);
+        notify(`Switched to ${mode === 'light' ? 'Light' : 'Dark'} mode`);
+      },
+      onOpenExportPreferences: () => setIsExportPrefsOpen(true),
+      onOpenImportPreferences: () => setIsImportPrefsOpen(true),
+      onResetPreferences: () => {
+        resetSettings();
+        notify('Preferences reset to defaults');
+      },
+      onOpenBridgeDocs: () => setIsShortcutsOpen(true),
+      onOpenAbout: () => setIsAboutOpen(true),
+    }),
     [
+      activeTabId,
+      activeFile,
+      openTabs.length,
+      closedTabsCount,
+      dirtyFilesCount,
+      hasActiveTextEditor,
+      isSaving,
+      isReadOnly,
+      canSave,
+      extensionStatus,
+      isSidebarOpen,
+      wordWrap,
+      minimap,
+      settings.colorMode,
+      settings.customShortcuts,
       handleNewTextFile,
       handleNewMarkdownFile,
-      activeTabId,
       handleCloseTab,
       handleCloseAllTabs,
       handleUndoCloseTab,
       openQuickOpen,
+      openCommandPalette,
       handleOpenDriveFromMenu,
       handleSaveCurrent,
       handleOpenSaveAs,
@@ -3331,12 +2540,9 @@ export default function App() {
       handleOpenPreferences,
       handleViewRefresh,
       updateSettings,
-      isSidebarOpen,
-      wordWrap,
-      minimap,
       handleOpenSystemShortcuts,
       handleOpenCustomShortcuts,
-      openCommandPalette,
+      triggerSidebarFolderAction,
       handleNextTab,
       handlePreviousTab,
       handleMoveLineDown,
@@ -3344,597 +2550,55 @@ export default function App() {
       handleGoToLine,
       handleOpenBridgeStatus,
       handleOpenBridgeDebugger,
+      startBridge,
+      stopBridge,
+      setColorMode,
+      resetSettings,
+      notify,
     ]
   );
 
-  // Global capture-phase shortcut & two-key chord engine (runs before Monaco receives key events)
-  useEffect(() => {
-    const handleGlobalKeyDown = (e: KeyboardEvent) => {
-      const hasBlockingModal = Boolean(
-        isPaletteOpen ||
-          isOpenFileModalOpen ||
-          isSearchOpen ||
-          isShortcutsOpen ||
-          isAboutOpen ||
-          isExportPrefsOpen ||
-          isImportPrefsOpen ||
-          saveAsTargetFileId ||
-          pendingCloseRequest ||
-          isRecordingShortcut
-      );
+  const ideCommands = useMemo(
+    () => commandRegistryBuilder.buildPaletteCommands(commandContext),
+    [commandContext]
+  );
 
-      if (hasBlockingModal) {
-        if (pendingChordRef.current) clearPendingChord();
-        return;
-      }
+  const handleExecuteShortcutCommand = useCallback(
+    (commandId: ShortcutCommandId) => {
+      commandRegistryBuilder.executeShortcutCommand(commandId, commandContext);
+    },
+    [commandContext]
+  );
 
-      // While the Go menu is open (activated via Alt+G), support Escape, ArrowUp/Down/Enter navigation, and 'G' -> Go to line
-      if (openTopMenuRef.current === 'go') {
-        if (e.key === 'Escape') {
-          e.preventDefault();
-          e.stopPropagation();
-          clearPendingChord();
-          setOpenTopMenu(null);
-          return;
-        }
+  const hasBlockingModal = Boolean(
+    isPaletteOpen ||
+      isOpenFileModalOpen ||
+      isSearchOpen ||
+      isShortcutsOpen ||
+      isAboutOpen ||
+      isExportPrefsOpen ||
+      isImportPrefsOpen ||
+      saveAsTargetFileId ||
+      pendingCloseRequest ||
+      isRecordingShortcut
+  );
 
-        if (
-          !e.ctrlKey &&
-          !e.altKey &&
-          !e.metaKey &&
-          !e.shiftKey &&
-          (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Enter')
-        ) {
-          // Clear any active Alt+G chord status indicator silently and let MenuBar navigate/activate the Go menu
-          if (pendingChordRef.current?.prefix === 'Alt+G') {
-            clearPendingChord();
-          }
-          return;
-        }
-      }
-
-      // If waiting for the second key of a two-step chord (e.g. Alt+T -> C, Alt+G -> G), capture it cleanly
-      if (pendingChordRef.current) {
-        if (e.key === 'Escape') {
-          e.preventDefault();
-          e.stopPropagation();
-          clearPendingChord();
-          if (openTopMenuRef.current === 'go') setOpenTopMenu(null);
-          return;
-        }
-
-        const secondStep = formatKeyEventStep(e);
-        if (!secondStep) {
-          // Ignore lone modifier presses (e.g. releasing/re-pressing Alt mid-chord)
-          return;
-        }
-
-        e.preventDefault();
-        e.stopPropagation();
-
-        const activePrefix = pendingChordRef.current.prefix;
-        const candidates = shortcutDispatchTable.chordPrefixes.get(activePrefix) || [];
-        const matched = candidates.find(entry =>
-          matchesChordSecondStep(secondStep, entry.steps[1], activePrefix)
-        );
-        clearPendingChord();
-        if (openTopMenuRef.current) {
-          setOpenTopMenu(null);
-        }
-
-        if (matched) {
-          executeShortcutCommand(matched.commandId);
-        } else if (activePrefix === 'Alt+G') {
-          const directSingle = shortcutDispatchTable.singleBindings.get(secondStep);
-          if (directSingle) {
-            executeShortcutCommand(directSingle.commandId);
-          } else {
-            notify(`Unknown shortcut chord: ${activePrefix} ${secondStep}`);
-          }
-        } else {
-          notify(`Unknown shortcut chord: ${activePrefix} ${secondStep}`);
-        }
-        return;
-      }
-
-      // If the Go menu is still open after the 2s chord banner expired, pressing plain 'G' still runs Go to line
-      if (
-        openTopMenuRef.current === 'go' &&
-        !e.ctrlKey &&
-        !e.altKey &&
-        !e.metaKey &&
-        !e.shiftKey &&
-        e.code === 'KeyG'
-      ) {
-        e.preventDefault();
-        e.stopPropagation();
-        setOpenTopMenu(null);
-        handleGoToLine();
-        return;
-      }
-
-      const step = formatKeyEventStep(e);
-      if (!step) {
-        return;
-      }
-
-      // Check two-key chord prefixes first (e.g. Alt+N, Alt+T, Alt+O, Alt+E, Alt+V, Alt+G, Alt+B, Alt+H)
-      const chordMatches = shortcutDispatchTable.chordPrefixes.get(step);
-      if (chordMatches && chordMatches.length > 0) {
-        e.preventDefault();
-        e.stopPropagation();
-        // Alt+G activates the Go dropdown menu in addition to accepting the Alt+G G chord
-        if (step === 'Alt+G') {
-          setOpenTopMenu('go');
-        } else if (openTopMenuRef.current) {
-          setOpenTopMenu(null);
-        }
-        const nextKeys = Array.from(new Set(chordMatches.map(m => m.steps[1])));
-        const chordState = { prefix: step, nextKeys };
-        pendingChordRef.current = chordState;
-        setPendingChord(chordState);
-        if (chordTimerRef.current !== null) {
-          window.clearTimeout(chordTimerRef.current);
-        }
-        chordTimerRef.current = window.setTimeout(() => {
-          clearPendingChord();
-        }, 2000);
-        return;
-      }
-
-      // Always allow Alt+G to toggle the Go menu even if the user remapped Go to line to another shortcut
-      if (step === 'Alt+G') {
-        e.preventDefault();
-        e.stopPropagation();
-        setOpenTopMenu(prev => (prev === 'go' ? null : 'go'));
-        return;
-      }
-
-      // Check single-step shortcuts (e.g. Alt+Down, Alt+Up, Ctrl+Shift+Down/Up, Alt+S, Ctrl+P, F1)
-      const singleMatch = shortcutDispatchTable.singleBindings.get(step);
-      if (singleMatch) {
-        e.preventDefault();
-        e.stopPropagation();
-        if (openTopMenuRef.current) {
-          setOpenTopMenu(null);
-        }
-        executeShortcutCommand(singleMatch.commandId);
-        return;
-      }
-
-      // Escape closes active virtual utility tabs (only when no top-level menu is open)
-      if (
-        e.key === 'Escape' &&
-        !openTopMenuRef.current &&
-        (activeTabId === BRIDGE_STATUS_TAB_ID ||
-          activeTabId === BRIDGE_DEBUGGER_TAB_ID ||
-          activeTabId === PREFERENCES_TAB_ID ||
-          activeTabId === SYSTEM_SHORTCUTS_TAB_ID ||
-          activeTabId === CUSTOM_SHORTCUTS_TAB_ID)
-      ) {
-        e.preventDefault();
-        handleCloseTab(activeTabId);
-      }
-    };
-
-    window.addEventListener('keydown', handleGlobalKeyDown, true);
-    return () => {
-      window.removeEventListener('keydown', handleGlobalKeyDown, true);
-    };
-  }, [
-    shortcutDispatchTable,
-    executeShortcutCommand,
-    clearPendingChord,
-    handleGoToLine,
+  // Capture-phase global shortcut & two-key chord hook
+  const { pendingChord } = useGlobalShortcuts({
+    customShortcuts: settings.customShortcuts,
+    hasBlockingModal,
+    openTopMenu,
+    setOpenTopMenu,
     activeTabId,
-    handleCloseTab,
-    notify,
-    isPaletteOpen,
-    isOpenFileModalOpen,
-    isSearchOpen,
-    isShortcutsOpen,
-    isAboutOpen,
-    isExportPrefsOpen,
-    isImportPrefsOpen,
-    saveAsTargetFileId,
-    pendingCloseRequest,
-    isRecordingShortcut,
-  ]);
-
-  // Clean up chord timer on unmount
-  useEffect(() => {
-    return () => {
-      if (chordTimerRef.current !== null) {
-        window.clearTimeout(chordTimerRef.current);
-      }
-    };
-  }, []);
-
-  // Unified IDE Command list for Command Palette (Ctrl+Shift+P / F1 / >)
-  const ideCommands = useMemo<IdeCommand[]>(() => {
-    const sc = (id: ShortcutCommandId) =>
-      getEffectivePrimaryShortcut(id, settings.customShortcuts) || undefined;
-    return [
-      {
-        id: 'file.newText',
-        category: 'File',
-        label: 'New Text file',
-        shortcut: sc('file.newText'),
-        action: handleNewTextFile,
-      },
-      {
-        id: 'file.newMarkdown',
-        category: 'File',
-        label: 'New Markdown file',
-        shortcut: sc('file.newMarkdown'),
-        action: handleNewMarkdownFile,
-      },
-      {
-        id: 'file.newTab',
-        category: 'File',
-        label: 'New tab',
-        shortcut: sc('file.newTab'),
-        action: handleNewTextFile,
-      },
-      {
-        id: 'file.closeTab',
-        category: 'File',
-        label: 'Close tab',
-        shortcut: sc('file.closeTab'),
-        disabled: !activeTabId,
-        action: () => activeTabId && handleCloseTab(activeTabId),
-      },
-      {
-        id: 'file.closeAllTabs',
-        category: 'File',
-        label: 'Close all tabs',
-        shortcut: sc('file.closeAllTabs'),
-        disabled: openTabs.length === 0,
-        action: handleCloseAllTabs,
-      },
-      {
-        id: 'file.undoCloseTab',
-        category: 'File',
-        label: 'Undo close tab',
-        shortcut: sc('file.undoCloseTab'),
-        disabled: closedTabsCount === 0,
-        action: handleUndoCloseTab,
-      },
-      {
-        id: 'file.open',
-        category: 'File',
-        label: 'Open...',
-        shortcut: sc('file.open'),
-        action: () => setIsOpenFileModalOpen(true),
-      },
-      {
-        id: 'file.quickOpen',
-        category: 'File',
-        label: 'Quick Open...',
-        shortcut: sc('file.quickOpen'),
-        action: openQuickOpen,
-      },
-      {
-        id: 'file.openDrive.pcloud',
-        category: 'File',
-        label: 'Open Drive: pCloud',
-        shortcut: sc('file.openDrive.pcloud'),
-        action: () => handleOpenDriveFromMenu('pcloud'),
-      },
-      {
-        id: 'file.openDrive.gdrive',
-        category: 'File',
-        label: 'Open Drive: Google Drive',
-        shortcut: sc('file.openDrive.gdrive'),
-        action: () => handleOpenDriveFromMenu('gdrive'),
-      },
-      {
-        id: 'file.openDrive.dropbox',
-        category: 'File',
-        label: 'Open Drive: Dropbox',
-        shortcut: sc('file.openDrive.dropbox'),
-        action: () => handleOpenDriveFromMenu('dropbox'),
-      },
-      {
-        id: 'file.openDrive.local',
-        category: 'File',
-        label: 'Open Drive: Local',
-        shortcut: sc('file.openDrive.local'),
-        action: () => handleOpenDriveFromMenu('local'),
-      },
-      {
-        id: 'file.save',
-        category: 'File',
-        label: 'Save Active File',
-        shortcut: sc('file.save'),
-        disabled:
-          !activeFile ||
-          activeFile.isLoadingContent ||
-          activeFile.contentLoaded === false ||
-          isSaving ||
-          (!activeFile.isUntitled && (isReadOnly || !canSave)),
-        action: () => handleSaveCurrent(),
-      },
-      {
-        id: 'file.saveAs',
-        category: 'File',
-        label: 'Save As...',
-        shortcut: sc('file.saveAs'),
-        disabled:
-          !activeFile ||
-          activeFile.isLoadingContent ||
-          activeFile.contentLoaded === false ||
-          isSaving,
-        action: () => handleOpenSaveAs(),
-      },
-      {
-        id: 'file.saveAll',
-        category: 'File',
-        label: `Save All Modified Files${dirtyFilesCount > 0 ? ` (${dirtyFilesCount})` : ''}`,
-        shortcut: sc('file.saveAll'),
-        disabled: dirtyFilesCount === 0 || isSaving || isReadOnly || !canSave,
-        action: handleSaveAll,
-      },
-      {
-        id: 'edit.invertSelection',
-        category: 'Edit',
-        label: 'Invert Selection',
-        shortcut: sc('edit.invertSelection'),
-        disabled: !hasActiveTextEditor,
-        action: () => void handleEditAction('invertSelection'),
-      },
-      {
-        id: 'edit.preferences',
-        category: 'Edit',
-        label: 'Open Preferences',
-        shortcut: sc('edit.preferences'),
-        action: handleOpenPreferences,
-      },
-      {
-        id: 'view.refresh',
-        category: 'View',
-        label: 'Refresh Workspace & Active File',
-        shortcut: sc('view.refresh'),
-        disabled: extensionStatus !== 'connected',
-        action: handleViewRefresh,
-      },
-      {
-        id: 'view.toggleSidebar',
-        category: 'View',
-        label: 'Toggle Primary Side Bar',
-        shortcut: sc('view.toggleSidebar'),
-        active: isSidebarOpen,
-        action: () => updateSettings({ sidebarOpen: !isSidebarOpen }),
-      },
-      {
-        id: 'view.searchWorkspace',
-        category: 'View',
-        label: 'Search Workspace...',
-        shortcut: sc('view.searchWorkspace'),
-        action: () => setIsSearchOpen(true),
-      },
-      {
-        id: 'view.toggleWordWrap',
-        category: 'View',
-        label: 'Toggle Word Wrap',
-        shortcut: sc('view.toggleWordWrap'),
-        active: wordWrap,
-        action: () => updateSettings({ wordWrap: !wordWrap }),
-      },
-      {
-        id: 'view.toggleMinimap',
-        category: 'View',
-        label: 'Toggle Code Minimap',
-        shortcut: sc('view.toggleMinimap'),
-        active: minimap,
-        action: () => updateSettings({ minimap: !minimap }),
-      },
-      {
-        id: 'view.systemShortcuts',
-        category: 'View',
-        label: 'Shortcuts: System shortcuts',
-        shortcut: sc('view.systemShortcuts'),
-        action: handleOpenSystemShortcuts,
-      },
-      {
-        id: 'view.customShortcuts',
-        category: 'View',
-        label: 'Shortcuts: Custom shortcuts',
-        shortcut: sc('view.customShortcuts'),
-        action: handleOpenCustomShortcuts,
-      },
-      {
-        id: 'view.expandFoldersLazy',
-        category: 'View',
-        label: 'Expand All Folders - Lazy (Loaded Only)',
-        action: () => triggerSidebarFolderAction('expand-lazy'),
-      },
-      {
-        id: 'view.expandFoldersFull',
-        category: 'View',
-        label: 'Expand All Folders - Full (Load Nested)',
-        action: () => triggerSidebarFolderAction('expand-full'),
-      },
-      {
-        id: 'view.collapseFolders',
-        category: 'View',
-        label: 'Collapse All Folders',
-        action: () => triggerSidebarFolderAction('collapse'),
-      },
-      {
-        id: 'go.nextTab',
-        category: 'Go',
-        label: 'Next tab',
-        shortcut: sc('go.nextTab'),
-        disabled: openTabs.length <= 1,
-        action: handleNextTab,
-      },
-      {
-        id: 'go.previousTab',
-        category: 'Go',
-        label: 'Previous tab',
-        shortcut: sc('go.previousTab'),
-        disabled: openTabs.length <= 1,
-        action: handlePreviousTab,
-      },
-      {
-        id: 'go.moveLineDown',
-        category: 'Go',
-        label: 'Move line down',
-        shortcut: sc('go.moveLineDown'),
-        disabled: !hasActiveTextEditor || isReadOnly,
-        action: handleMoveLineDown,
-      },
-      {
-        id: 'go.moveLineUp',
-        category: 'Go',
-        label: 'Move line up',
-        shortcut: sc('go.moveLineUp'),
-        disabled: !hasActiveTextEditor || isReadOnly,
-        action: handleMoveLineUp,
-      },
-      {
-        id: 'go.goToLine',
-        category: 'Go',
-        label: 'Go to line',
-        shortcut: sc('go.goToLine'),
-        disabled: !hasActiveTextEditor,
-        action: handleGoToLine,
-      },
-      {
-        id: 'bridge.status',
-        category: 'Bridge',
-        label: 'Open Extension Bridge Status',
-        shortcut: sc('bridge.status'),
-        action: handleOpenBridgeStatus,
-      },
-      {
-        id: 'bridge.interactionsLog',
-        category: 'Bridge',
-        label: 'Show Interactions Log',
-        shortcut: sc('bridge.interactionsLog'),
-        action: handleOpenBridgeDebugger,
-      },
-      {
-        id: 'bridge.connect',
-        category: 'Bridge',
-        label: 'Connect to Clockie H2 Bridge',
-        disabled: extensionStatus === 'connected',
-        action: () => startBridge(),
-      },
-      {
-        id: 'bridge.disconnect',
-        category: 'Bridge',
-        label: 'Disconnect Bridge Session',
-        disabled: extensionStatus === 'disconnected',
-        action: stopBridge,
-      },
-      {
-        id: 'preferences.lightMode',
-        category: 'Preferences',
-        label: 'Switch Color Theme to Light Mode',
-        active: settings.colorMode === 'light',
-        action: () => {
-          setColorMode('light');
-          notify('Switched to Light mode');
-        },
-      },
-      {
-        id: 'preferences.darkMode',
-        category: 'Preferences',
-        label: 'Switch Color Theme to Dark Mode',
-        active: settings.colorMode === 'dark',
-        action: () => {
-          setColorMode('dark');
-          notify('Switched to Dark mode');
-        },
-      },
-      {
-        id: 'preferences.exportJson',
-        category: 'Preferences',
-        label: 'Export Preferences to JSON...',
-        action: () => setIsExportPrefsOpen(true),
-      },
-      {
-        id: 'preferences.importJson',
-        category: 'Preferences',
-        label: 'Import Preferences from JSON...',
-        action: () => setIsImportPrefsOpen(true),
-      },
-      {
-        id: 'preferences.reset',
-        category: 'Preferences',
-        label: 'Reset Preferences to Defaults',
-        action: () => {
-          resetSettings();
-          notify('Preferences reset to defaults');
-        },
-      },
-      {
-        id: 'help.bridgeDocs',
-        category: 'Help',
-        label: 'Bridge Documentation',
-        shortcut: sc('help.bridgeDocs'),
-        action: () => setIsShortcutsOpen(true),
-      },
-      {
-        id: 'help.about',
-        category: 'Help',
-        label: 'About Monarch IDE',
-        shortcut: sc('help.about'),
-        action: () => setIsAboutOpen(true),
-      },
-    ];
-  }, [
-    settings.customShortcuts,
-    settings.colorMode,
-    handleNewTextFile,
-    handleNewMarkdownFile,
-    activeTabId,
-    handleCloseTab,
-    openTabs.length,
-    handleCloseAllTabs,
-    closedTabsCount,
-    handleUndoCloseTab,
-    openQuickOpen,
-    handleOpenDriveFromMenu,
-    activeFile,
-    isSaving,
-    isReadOnly,
-    canSave,
-    handleSaveCurrent,
-    handleOpenSaveAs,
-    dirtyFilesCount,
-    handleSaveAll,
-    hasActiveTextEditor,
-    handleEditAction,
-    handleOpenPreferences,
-    extensionStatus,
-    handleViewRefresh,
-    isSidebarOpen,
-    updateSettings,
-    wordWrap,
-    minimap,
-    handleOpenSystemShortcuts,
-    handleOpenCustomShortcuts,
-    triggerSidebarFolderAction,
-    handleNextTab,
-    handlePreviousTab,
-    handleMoveLineDown,
-    handleMoveLineUp,
-    handleGoToLine,
-    handleOpenBridgeStatus,
-    handleOpenBridgeDebugger,
-    startBridge,
-    stopBridge,
-    setColorMode,
-    notify,
-    resetSettings,
-  ]);
+    onExecuteCommand: handleExecuteShortcutCommand,
+    onGoToLine: handleGoToLine,
+    onCloseTab: id => handleCloseTab(id),
+    onNotify: notify,
+  });
 
   return (
-    <div className="h-screen w-screen flex flex-col bg-slate-50 dark:bg-[#18181b] text-slate-900 dark:text-zinc-200 select-auto overflow-hidden">
-      {/* Always-Visible Standardised Main Menu Bar + Centered Command Palette Bar */}
+    <div className="h-dvh w-full flex flex-col bg-slate-50 dark:bg-[#18181b] text-slate-900 dark:text-zinc-200 select-auto overflow-hidden">
+      {/* Main Menu Bar + Centered Command Palette Trigger */}
       <MenuBar
         workspaceName={workspaceName}
         hasActiveFile={Boolean(activeFile)}
@@ -3943,7 +2607,9 @@ export default function App() {
         openTabsCount={openTabs.length}
         closedTabsCount={closedTabsCount}
         isActiveFileUntitled={Boolean(activeFile?.isUntitled)}
-        isActiveFileLoaded={Boolean(activeFile && activeFile.contentLoaded !== false && !activeFile.isLoadingContent)}
+        isActiveFileLoaded={Boolean(
+          activeFile && activeFile.contentLoaded !== false && !activeFile.isLoadingContent
+        )}
         dirtyFilesCount={dirtyFilesCount}
         isSaving={isSaving}
         isReadOnly={isReadOnly}
@@ -3971,7 +2637,9 @@ export default function App() {
         onSaveCurrent={() => handleSaveCurrent()}
         onSaveAs={() => handleOpenSaveAs()}
         onSaveAll={handleSaveAll}
-        onEditAction={action => void handleEditAction(action)}
+        onEditAction={action => {
+          void handleEditAction(action);
+        }}
         onOpenPreferences={handleOpenPreferences}
         onRefreshView={handleViewRefresh}
         onToggleSidebar={() => updateSettings({ sidebarOpen: !isSidebarOpen })}
@@ -3992,32 +2660,15 @@ export default function App() {
       />
 
       {/* Graceful Connection Refusal Notice */}
-      {connectionError && extensionStatus !== 'connected' && (
-        <div className="px-4 py-1.5 bg-red-50 dark:bg-red-950/70 border-b border-red-200 dark:border-red-500/40 text-red-900 dark:text-red-100 text-xs flex items-center justify-between gap-3 shrink-0">
-          <div className="flex items-center gap-2">
-            <AlertTriangle className="w-4 h-4 text-red-600 dark:text-red-400 shrink-0" />
-            <span>
-              <strong>H2 Bridge Notice{connectionReasonCode ? ` (${connectionReasonCode})` : ''}:</strong>{' '}
-              {connectionError}
-            </span>
-          </div>
-          <div className="flex items-center gap-2 shrink-0">
-            <button
-              onClick={() => startBridge()}
-              className="px-2.5 py-0.5 rounded bg-blue-600 hover:bg-blue-500 text-white text-[11px] font-medium transition"
-            >
-              Retry Connect
-            </button>
-            <button
-              onClick={dismissConnectionError}
-              className="p-0.5 hover:bg-red-100 dark:hover:bg-red-900/60 rounded text-red-700 dark:text-red-300"
-              title="Dismiss notice"
-            >
-              <X className="w-3.5 h-3.5" />
-            </button>
-          </div>
-        </div>
-      )}
+      <WorkspaceConnectionBanner
+        extensionStatus={extensionStatus}
+        connectionError={connectionError}
+        connectionReasonCode={connectionReasonCode}
+        onRetryConnect={() => {
+          void startBridge();
+        }}
+        onDismiss={dismissConnectionError}
+      />
 
       {/* Main Workspace: Resizable Sidebar + Splitter + Editor */}
       <div className="flex-1 flex overflow-hidden">
@@ -4077,10 +2728,7 @@ export default function App() {
               aria-orientation="vertical"
               aria-label="Resize primary sidebar"
               onMouseDown={handleSidebarResizeMouseDown}
-              onDoubleClick={() => {
-                updateSettings({ sidebarWidth: 260 });
-                notify('Sidebar width reset to 260 px');
-              }}
+              onDoubleClick={handleResetSidebarWidth}
               title="Drag to resize sidebar (double-click to reset)"
               className={`w-1 h-full shrink-0 cursor-col-resize transition-colors border-r border-slate-200 dark:border-zinc-800 ${
                 isResizingSidebar
@@ -4097,7 +2745,10 @@ export default function App() {
             openTabs={openTabs}
             activeTabId={activeTabId}
             files={files}
-            closeTabShortcut={getEffectivePrimaryShortcut('file.closeTab', settings.customShortcuts)}
+            closeTabShortcut={shortcutEngine.getEffectivePrimaryShortcut(
+              'file.closeTab',
+              settings.customShortcuts
+            )}
             onSelectTab={handleSelectTab}
             onCloseTab={handleCloseTab}
             onCloseAllTabs={handleCloseAllTabs}
@@ -4130,7 +2781,9 @@ export default function App() {
                     onUnobserve={id => {
                       void unobserveCloud(id);
                     }}
-                    onConnectBridge={() => startBridge()}
+                    onConnectBridge={() => {
+                      void startBridge();
+                    }}
                     onStopBridge={stopBridge}
                     onClearLogs={clearLogs}
                     onClose={() => handleCloseTab(BRIDGE_STATUS_TAB_ID)}
@@ -4146,7 +2799,9 @@ export default function App() {
                     connectionReasonCode={connectionReasonCode}
                     onClose={() => handleCloseTab(BRIDGE_DEBUGGER_TAB_ID)}
                     onClearLogs={clearLogs}
-                    onConnectBridge={() => startBridge()}
+                    onConnectBridge={() => {
+                      void startBridge();
+                    }}
                   />
                 }
                 preferencesView={
@@ -4205,9 +2860,18 @@ export default function App() {
                     onClose={() => handleCloseTab(CUSTOM_SHORTCUTS_TAB_ID)}
                   />
                 }
-                newFileShortcutLabel={getEffectivePrimaryShortcut('file.newText', settings.customShortcuts)}
-                quickOpenShortcutLabel={getEffectivePrimaryShortcut('file.quickOpen', settings.customShortcuts)}
-                searchShortcutLabel={getEffectivePrimaryShortcut('view.searchWorkspace', settings.customShortcuts)}
+                newFileShortcutLabel={shortcutEngine.getEffectivePrimaryShortcut(
+                  'file.newText',
+                  settings.customShortcuts
+                )}
+                quickOpenShortcutLabel={shortcutEngine.getEffectivePrimaryShortcut(
+                  'file.quickOpen',
+                  settings.customShortcuts
+                )}
+                searchShortcutLabel={shortcutEngine.getEffectivePrimaryShortcut(
+                  'view.searchWorkspace',
+                  settings.customShortcuts
+                )}
                 editorActionsRef={editorActionsRef}
                 onLoadSampleWorkspace={handleLoadSampleWorkspace}
                 onContentChange={handleContentChange}
@@ -4245,121 +2909,52 @@ export default function App() {
         onOpenBridgeStatus={handleOpenBridgeStatus}
       />
 
-      {/* Unified Quick Open (Ctrl+P) & Command Palette (Ctrl+Shift+P / F1 / >) Modal */}
-      <CommandPaletteModal
-        isOpen={isPaletteOpen}
-        initialMode={paletteInitialMode}
-        files={files}
-        commands={ideCommands}
-        onClose={() => setIsPaletteOpen(false)}
-        onSelectFile={handleSelectFile}
-      />
-
-      {/* File -> Open Cloud File Picker Modal (Alt+O O) */}
-      <OpenCloudFileModal
-        isOpen={isOpenFileModalOpen}
+      {/* All Top-Level Workspace Modals */}
+      <WorkspaceModalsHost
         files={files}
         selectedFolder={selectedFolder}
-        isBridgeConnected={extensionStatus === 'connected'}
-        availableDrives={connectedDrives}
-        defaultDrive={
-          selectedDrive && selectedDrive !== 'all'
-            ? selectedDrive
-            : cloudProvider !== 'all' && cloudProvider !== 'Standalone'
-              ? cloudProvider
-              : connectedDrives[0] || 'pcloud'
-        }
-        listDriveEntries={listDriveEntries}
-        onOpenFile={handleOpenCloudFileSelection}
-        onClose={() => setIsOpenFileModalOpen(false)}
-      />
-
-      {/* Global Workspace Search (Ctrl+Shift+F) Modal */}
-      <SearchWorkspaceModal
-        isOpen={isSearchOpen}
-        files={files}
-        onClose={() => setIsSearchOpen(false)}
-        onSelectFile={handleSelectFile}
-      />
-
-      {/* Bridge Documentation Modal (Help -> Bridge Documentation) */}
-      <ShortcutsModal
-        isOpen={isShortcutsOpen}
-        onClose={() => setIsShortcutsOpen(false)}
-        onOpenSystemShortcuts={handleOpenSystemShortcuts}
-      />
-
-      {/* About Monarch IDE Modal (Alt+H A) */}
-      <AboutModal
-        isOpen={isAboutOpen}
+        settings={settings}
         extensionStatus={extensionStatus}
         handshakeInfo={handshakeInfo}
-        onClose={() => setIsAboutOpen(false)}
-      />
-
-      {/* Export Preferences to JSON Modal (Step 1b) */}
-      <PreferencesExportModal
-        isOpen={isExportPrefsOpen}
-        settings={settings}
-        isBridgeConnected={extensionStatus === 'connected'}
-        isReadOnly={isReadOnly}
-        canSave={canSave}
-        availableDrives={connectedDrives}
-        listDriveEntries={listDriveEntries}
-        saveRawCloudFile={saveRawCloudFile}
-        onPersistExportOptions={updateSettings}
-        onExportSuccess={notify}
-        onClose={() => setIsExportPrefsOpen(false)}
-      />
-
-      {/* Import Preferences from JSON Modal (Step 1b) */}
-      <PreferencesImportModal
-        isOpen={isImportPrefsOpen}
-        settings={settings}
-        isBridgeConnected={extensionStatus === 'connected'}
-        availableDrives={connectedDrives}
-        listDriveEntries={listDriveEntries}
-        readRawCloudFile={readRawCloudFile}
-        onImportPreferences={importSettingsFromJson}
-        onImportSuccess={notify}
-        onClose={() => setIsImportPrefsOpen(false)}
-      />
-      {/* Save / Save As Cloud Destination Modal */}
-      <SaveAsModal
-        isOpen={Boolean(saveAsTargetFile)}
-        targetFile={saveAsTargetFile}
-        files={files}
-        selectedFolder={selectedFolder}
-        isBridgeConnected={extensionStatus === 'connected'}
         isReadOnly={isReadOnly}
         canSave={canSave}
         canCreateFolders={canCreateFolders}
-        availableDrives={connectedDrives}
-        defaultDrive={
-          selectedDrive && selectedDrive !== 'all'
-            ? selectedDrive
-            : cloudProvider !== 'all' && cloudProvider !== 'Standalone'
-              ? cloudProvider
-              : connectedDrives[0] || 'pcloud'
-        }
+        connectedDrives={connectedDrives}
+        defaultModalDrive={defaultModalDrive}
+        ideCommands={ideCommands}
+        isPaletteOpen={isPaletteOpen}
+        paletteInitialMode={paletteInitialMode}
+        isOpenFileModalOpen={isOpenFileModalOpen}
+        isSearchOpen={isSearchOpen}
+        isShortcutsOpen={isShortcutsOpen}
+        isAboutOpen={isAboutOpen}
+        isExportPrefsOpen={isExportPrefsOpen}
+        isImportPrefsOpen={isImportPrefsOpen}
+        saveAsTargetFile={saveAsTargetFile}
+        pendingCloseRequest={pendingCloseRequest}
         listDriveEntries={listDriveEntries}
+        readRawCloudFile={readRawCloudFile}
+        saveRawCloudFile={saveRawCloudFile}
         createRawCloudFolder={createRawCloudFolder}
+        onClosePalette={() => setIsPaletteOpen(false)}
+        onSelectFile={handleSelectFile}
+        onOpenCloudFileSelection={handleOpenCloudFileSelection}
+        onCloseOpenFileModal={() => setIsOpenFileModalOpen(false)}
+        onCloseSearch={() => setIsSearchOpen(false)}
+        onCloseShortcuts={() => setIsShortcutsOpen(false)}
+        onOpenSystemShortcuts={handleOpenSystemShortcuts}
+        onCloseAbout={() => setIsAboutOpen(false)}
+        onPersistExportOptions={updateSettings}
+        onCloseExportPrefs={() => setIsExportPrefsOpen(false)}
+        onImportPreferences={importSettingsFromJson}
+        onCloseImportPrefs={() => setIsImportPrefsOpen(false)}
         onConfirmSaveToCloud={handleConfirmSaveToCloud}
         onDownloadLocalFallback={handleDownloadLocalFallback}
-        onClose={() => {
-          if (saveAsTargetFile) {
-            pendingSaveThenCloseIdsRef.current.delete(saveAsTargetFile.id);
-          }
-          setSaveAsTargetFileId(null);
-        }}
-      />
-
-      {/* Unsaved Changes Confirmation Modal when Closing Dirty Tabs */}
-      <UnsavedChangesModal
-        request={pendingCloseRequest}
-        onSaveAndClose={handleUnsavedSaveAndClose}
-        onDiscardAndClose={handleUnsavedDiscardAndClose}
-        onCancel={() => setPendingCloseRequest(null)}
+        onCloseSaveAs={handleCloseSaveAsModal}
+        onUnsavedSaveAndClose={handleUnsavedSaveAndClose}
+        onUnsavedDiscardAndClose={handleUnsavedDiscardAndClose}
+        onCancelPendingClose={() => setPendingCloseRequest(null)}
+        onNotify={notify}
       />
     </div>
   );

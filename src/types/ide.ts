@@ -250,7 +250,8 @@ export type H2MessageType =
 export interface BridgeMessage {
   id: string;
   direction: 'incoming' | 'outgoing' | 'event';
-  type: H2MessageType | string;
+  /** Known v1.6 protocol message type, with autocomplete preserved alongside arbitrary strings */
+  type: H2MessageType | (string & {});
   requestId?: string;
   sessionId?: string | null;
   channel?: 'postMessage' | 'system';

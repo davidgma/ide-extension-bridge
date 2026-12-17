@@ -1,16 +1,20 @@
 /**
- * Export Preferences to JSON Modal (Step 1b).
+ * Export Preferences to JSON Modal.
  * Exports all IDE preferences to a connected cloud drive (defaulting to
  * `pcloud/<yyyy>/downloads/ide-preferences-<yyyy-MM-dd>.json`) via the Clockie H2 Bridge,
- * supports choosing another cloud folder via a popup browser modal, asks overwrite confirmation
- * when the destination file already exists, and provides an always-available local download fallback.
+ * supports choosing another cloud folder via `CloudFolderPickerModal`, confirms overwrites
+ * when the destination file already exists, and provides a local download fallback.
+ *
+ * Delegates path/filename sanitization, JSON serialization, and deferred-revoke local downloads
+ * to `preferencesTransferService`, and guards modal initialization with an open-edge ref so
+ * background state updates never reset user edits mid-dialog.
  *
  * Official Documentation:
  * - React: https://react.dev/reference/react
  * - Blob & Object URLs: https://developer.mozilla.org/en-US/docs/Web/API/URL/createObjectURL_static
  */
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   X,
   Download,
@@ -23,9 +27,10 @@ import {
   Loader2,
 } from 'lucide-react';
 import { CloudProvider, IdeSettings } from '../types/ide';
-import { buildDatedPreferencesFilename, getCurrentYearString } from '../hooks/useIdeSettings';
+import { settingsManager } from '../services/SettingsManager';
+import { preferencesTransferService } from '../services/PreferencesTransferService';
 import { CloudFolderPickerModal, DriveEntriesResult } from './CloudFolderPickerModal';
-import { H2SaveFileRes } from '../utils/h2BridgeClient';
+import { H2SaveFileRes } from '../services/H2BridgeClient';
 
 interface PreferencesExportModalProps {
   isOpen: boolean;
@@ -64,12 +69,16 @@ export const PreferencesExportModal: React.FC<PreferencesExportModalProps> = ({
   onExportSuccess,
   onClose,
 }) => {
-  const [provider, setProvider] = useState<CloudProvider>(settings.preferencesExportProvider || 'pcloud');
+  const [provider, setProvider] = useState<CloudProvider>(
+    settings.preferencesExportProvider || 'pcloud'
+  );
   const [folderPath, setFolderPath] = useState<string>(
-    settings.preferencesExportFolder || `${getCurrentYearString()}/downloads`
+    settings.preferencesExportFolder || `${settingsManager.getCurrentYearString()}/downloads`
   );
   const [filename, setFilename] = useState<string>(settings.preferencesExportFilename);
-  const [useAutoDate, setUseAutoDate] = useState<boolean>(settings.preferencesUseAutoDateFilename);
+  const [useAutoDate, setUseAutoDate] = useState<boolean>(
+    settings.preferencesUseAutoDateFilename
+  );
   const [isFolderPickerOpen, setIsFolderPickerOpen] = useState(false);
 
   const [isCheckingOrSaving, setIsCheckingOrSaving] = useState(false);
@@ -79,18 +88,23 @@ export const PreferencesExportModal: React.FC<PreferencesExportModalProps> = ({
     fileId?: string;
   } | null>(null);
 
-  // Sync fields each time the modal opens, updating filename to today's date when auto-date is active
+  const wasOpenRef = useRef(false);
+
+  // Initialize fields only on false -> true open edge so parent re-renders never wipe edits
   useEffect(() => {
-    if (!isOpen) return;
+    const justOpened = isOpen && !wasOpenRef.current;
+    wasOpenRef.current = isOpen;
+    if (!justOpened) return;
+
     const defaultProvider =
       settings.preferencesExportProvider ||
       (availableDrives.includes('pcloud') ? 'pcloud' : availableDrives[0] || 'pcloud');
     const defaultFolder =
-      settings.preferencesExportFolder || `${getCurrentYearString()}/downloads`;
+      settings.preferencesExportFolder || `${settingsManager.getCurrentYearString()}/downloads`;
     const autoDate = settings.preferencesUseAutoDateFilename;
     const resolvedFilename = autoDate
-      ? buildDatedPreferencesFilename()
-      : settings.preferencesExportFilename || buildDatedPreferencesFilename();
+      ? settingsManager.buildDatedPreferencesFilename()
+      : settings.preferencesExportFilename || settingsManager.buildDatedPreferencesFilename();
 
     setProvider(defaultProvider);
     setFolderPath(defaultFolder);
@@ -101,65 +115,73 @@ export const PreferencesExportModal: React.FC<PreferencesExportModalProps> = ({
     setIsFolderPickerOpen(false);
   }, [isOpen, settings, availableDrives]);
 
-  const normalizeFilename = (raw: string): string => {
-    const trimmed = raw.trim().replace(/^\/+|\/+$/g, '');
-    if (!trimmed) return '';
-    return trimmed.toLowerCase().endsWith('.json') ? trimmed : `${trimmed}.json`;
-  };
-
-  const buildUpdatedSettingsPayload = useCallback(
-    (finalFilename: string, cleanFolder: string) => {
-      const patch: Partial<IdeSettings> = {
-        preferencesExportProvider: provider,
-        preferencesExportFolder: cleanFolder,
-        preferencesExportFilename: finalFilename,
-        preferencesUseAutoDateFilename: useAutoDate,
-      };
-      onPersistExportOptions(patch);
-      const merged: IdeSettings = {
-        ...settings,
-        ...patch,
-      };
-      return JSON.stringify(merged, null, 2);
-    },
-    [provider, useAutoDate, settings, onPersistExportOptions]
+  const buildExportPatch = useCallback(
+    (finalFilename: string, cleanFolder: string): Partial<IdeSettings> => ({
+      preferencesExportProvider: provider,
+      preferencesExportFolder: cleanFolder,
+      preferencesExportFilename: finalFilename,
+      preferencesUseAutoDateFilename: useAutoDate,
+    }),
+    [provider, useAutoDate]
   );
 
   const executeCloudSave = useCallback(
-    async (relativePath: string, cleanFolder: string, finalFilename: string, existingFileId?: string) => {
+    async (
+      relativePath: string,
+      cleanFolder: string,
+      finalFilename: string,
+      existingFileId?: string
+    ) => {
       setIsCheckingOrSaving(true);
       setError(null);
       try {
-        const jsonText = buildUpdatedSettingsPayload(finalFilename, cleanFolder);
+        const patch = buildExportPatch(finalFilename, cleanFolder);
+        const jsonText = preferencesTransferService.serializeSettings(settings, patch);
+
         await saveRawCloudFile({
           provider,
           relativePath,
           fileId: existingFileId,
           content: jsonText,
         });
+
+        // Persist updated export defaults only after cloud write succeeds
+        onPersistExportOptions(patch);
         setOverwritePending(null);
         onExportSuccess(`Exported preferences to ${provider}/${relativePath}`);
         onClose();
-      } catch (err: any) {
-        setError(err?.message || 'Failed to save preferences file to cloud drive.');
+      } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : undefined;
+        setError(message || 'Failed to save preferences file to cloud drive.');
       } finally {
         setIsCheckingOrSaving(false);
       }
     },
-    [provider, buildUpdatedSettingsPayload, saveRawCloudFile, onExportSuccess, onClose]
+    [
+      provider,
+      settings,
+      buildExportPatch,
+      saveRawCloudFile,
+      onPersistExportOptions,
+      onExportSuccess,
+      onClose,
+    ]
   );
 
   const handleCloudExport = useCallback(async () => {
     if (overwritePending || isFolderPickerOpen || isCheckingOrSaving) return;
 
-    const finalFilename = normalizeFilename(filename);
-    if (!finalFilename) {
-      setError('Please enter a filename before exporting.');
+    const validation = preferencesTransferService.validateExportFilename(filename);
+    if (!validation.valid) {
+      setError(validation.error || 'Please enter a valid filename before exporting.');
       return;
     }
+    const finalFilename = validation.filename;
 
     if (!isBridgeConnected) {
-      setError('Extension bridge is disconnected. Connect Clockie H2 or use Download to Computer (.json) below.');
+      setError(
+        'Extension bridge is disconnected. Connect Clockie H2 or use Download to Computer (.json) below.'
+      );
       return;
     }
 
@@ -168,14 +190,16 @@ export const PreferencesExportModal: React.FC<PreferencesExportModalProps> = ({
       return;
     }
 
-    const cleanFolder = folderPath.trim().replace(/^\/+|\/+$/g, '');
-    const targetRelativePath = cleanFolder ? `${cleanFolder}/${finalFilename}` : finalFilename;
+    const cleanFolder = preferencesTransferService.sanitizeFolderPath(folderPath);
+    const targetRelativePath = preferencesTransferService.buildTargetRelativePath(
+      cleanFolder,
+      finalFilename
+    );
 
     setIsCheckingOrSaving(true);
     setError(null);
 
     try {
-      // Check if destination file already exists so we can ask overwrite confirmation
       let matchedFileId: string | undefined;
       let fileAlreadyExists = false;
 
@@ -209,8 +233,9 @@ export const PreferencesExportModal: React.FC<PreferencesExportModalProps> = ({
       }
 
       await executeCloudSave(targetRelativePath, cleanFolder, finalFilename);
-    } catch (err: any) {
-      setError(err?.message || 'Export failed.');
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : undefined;
+      setError(message || 'Export failed.');
       setIsCheckingOrSaving(false);
     }
   }, [
@@ -228,29 +253,28 @@ export const PreferencesExportModal: React.FC<PreferencesExportModalProps> = ({
   ]);
 
   const handleLocalDownloadFallback = () => {
-    const finalFilename = normalizeFilename(filename) || buildDatedPreferencesFilename();
-    const cleanFolder = folderPath.trim().replace(/^\/+|\/+$/g, '');
-    const jsonText = buildUpdatedSettingsPayload(finalFilename, cleanFolder);
+    const validation = preferencesTransferService.validateExportFilename(filename);
+    const finalFilename = validation.valid
+      ? validation.filename
+      : settingsManager.buildDatedPreferencesFilename();
+    const cleanFolder = preferencesTransferService.sanitizeFolderPath(folderPath);
+    const patch = buildExportPatch(finalFilename, cleanFolder);
+    const jsonText = preferencesTransferService.serializeSettings(settings, patch);
 
-    const blob = new Blob([jsonText], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = finalFilename;
-    link.click();
-    URL.revokeObjectURL(url);
-
+    preferencesTransferService.triggerLocalJsonDownload(jsonText, finalFilename);
+    onPersistExportOptions(patch);
     onExportSuccess(`Downloaded ${finalFilename} to computer`);
     onClose();
   };
 
-  // Keyboard shortcuts: Escape cancels/closes, Enter submits Export (or confirms overwrite)
+  // Capture-phase keyboard handler: Escape cancels/closes without bubbling to underlying tab
   useEffect(() => {
     if (!isOpen || isFolderPickerOpen) return;
 
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
+        e.stopPropagation();
         if (overwritePending) {
           setOverwritePending(null);
         } else {
@@ -261,13 +285,13 @@ export const PreferencesExportModal: React.FC<PreferencesExportModalProps> = ({
         if (tag === 'BUTTON') return;
         e.preventDefault();
         if (overwritePending) {
-          const cleanFolder = folderPath.trim().replace(/^\/+|\/+$/g, '');
-          const finalFilename = normalizeFilename(filename);
-          if (finalFilename) {
+          const cleanFolder = preferencesTransferService.sanitizeFolderPath(folderPath);
+          const validation = preferencesTransferService.validateExportFilename(filename);
+          if (validation.valid) {
             executeCloudSave(
               overwritePending.relativePath,
               cleanFolder,
-              finalFilename,
+              validation.filename,
               overwritePending.fileId
             );
           }
@@ -277,8 +301,8 @@ export const PreferencesExportModal: React.FC<PreferencesExportModalProps> = ({
       }
     };
 
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => window.removeEventListener('keydown', handleKeyDown, true);
   }, [
     isOpen,
     isFolderPickerOpen,
@@ -292,11 +316,14 @@ export const PreferencesExportModal: React.FC<PreferencesExportModalProps> = ({
 
   if (!isOpen) return null;
 
-  const cleanFolderDisplay = folderPath.trim().replace(/^\/+|\/+$/g, '');
-  const finalNameDisplay = normalizeFilename(filename) || '(filename required)';
+  const cleanFolderDisplay = preferencesTransferService.sanitizeFolderPath(folderPath);
+  const nameValidation = preferencesTransferService.validateExportFilename(filename);
+  const finalNameDisplay = nameValidation.valid ? nameValidation.filename : '(valid filename required)';
   const fullTargetPreview = cleanFolderDisplay
     ? `${provider}/${cleanFolderDisplay}/${finalNameDisplay}`
     : `${provider}/${finalNameDisplay}`;
+
+  const driveOptions = availableDrives.length > 0 ? availableDrives : [provider];
 
   return (
     <>
@@ -304,17 +331,20 @@ export const PreferencesExportModal: React.FC<PreferencesExportModalProps> = ({
         <div
           role="dialog"
           aria-modal="true"
-          aria-label="Export Preferences to JSON"
+          aria-labelledby="export-preferences-title"
           className="w-full max-w-lg bg-white dark:bg-[#18181b] border border-slate-200 dark:border-zinc-700 rounded-2xl shadow-2xl overflow-hidden select-auto"
         >
           {/* Header */}
           <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-900/80">
             <div className="flex items-center gap-2.5">
               <div className="p-2 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-600 dark:text-emerald-400">
-                <Download className="w-4 h-4" />
+                <Download className="w-4 h-4" aria-hidden="true" />
               </div>
               <div>
-                <h2 className="text-sm font-bold text-slate-900 dark:text-white">
+                <h2
+                  id="export-preferences-title"
+                  className="text-sm font-bold text-slate-900 dark:text-white"
+                >
                   Export Preferences to JSON
                 </h2>
                 <p className="text-[11.5px] text-slate-500 dark:text-zinc-400">
@@ -326,7 +356,8 @@ export const PreferencesExportModal: React.FC<PreferencesExportModalProps> = ({
               type="button"
               onClick={onClose}
               className="p-1 rounded-lg hover:bg-slate-200 dark:hover:bg-zinc-800 text-slate-500 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-white transition"
-              title="Close"
+              title="Close (Esc)"
+              aria-label="Close Export Preferences modal"
             >
               <X className="w-4 h-4" />
             </button>
@@ -341,7 +372,7 @@ export const PreferencesExportModal: React.FC<PreferencesExportModalProps> = ({
               </label>
               <div className="flex items-center gap-2">
                 <div className="flex items-center gap-1.5 px-2.5 py-2 rounded-lg border border-slate-200 dark:border-zinc-700 bg-slate-100 dark:bg-zinc-900 font-mono text-slate-800 dark:text-zinc-200 shrink-0">
-                  <HardDrive className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                  <HardDrive className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" aria-hidden="true" />
                   <select
                     value={provider}
                     onChange={e => {
@@ -351,7 +382,7 @@ export const PreferencesExportModal: React.FC<PreferencesExportModalProps> = ({
                     className="bg-transparent focus:outline-none text-xs font-mono"
                     aria-label="Cloud Drive"
                   >
-                    {(availableDrives.length > 0 ? availableDrives : [provider]).map(drive => (
+                    {driveOptions.map(drive => (
                       <option
                         key={drive}
                         value={drive}
@@ -365,12 +396,13 @@ export const PreferencesExportModal: React.FC<PreferencesExportModalProps> = ({
 
                 <input
                   type="text"
+                  aria-label="Cloud export folder path"
                   value={folderPath}
                   onChange={e => {
                     setFolderPath(e.target.value);
                     setOverwritePending(null);
                   }}
-                  placeholder="2026/downloads"
+                  placeholder={`${settingsManager.getCurrentYearString()}/downloads`}
                   className="flex-1 px-3 py-2 rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-slate-900 dark:text-white font-mono text-xs focus:outline-none focus:ring-2 focus:ring-blue-500/50"
                 />
 
@@ -385,7 +417,7 @@ export const PreferencesExportModal: React.FC<PreferencesExportModalProps> = ({
                       : 'Connect extension bridge to browse cloud folders'
                   }
                 >
-                  <FolderOpen className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                  <FolderOpen className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" aria-hidden="true" />
                   <span>Choose Folder...</span>
                 </button>
               </div>
@@ -397,32 +429,35 @@ export const PreferencesExportModal: React.FC<PreferencesExportModalProps> = ({
             {/* Filename */}
             <div className="space-y-1.5">
               <div className="flex items-center justify-between">
-                <label className="font-medium text-slate-700 dark:text-zinc-300">
+                <label htmlFor="export-preferences-filename" className="font-medium text-slate-700 dark:text-zinc-300">
                   Filename
                 </label>
                 <button
                   type="button"
                   onClick={() => {
                     setUseAutoDate(true);
-                    setFilename(buildDatedPreferencesFilename());
+                    setFilename(settingsManager.buildDatedPreferencesFilename());
                     setOverwritePending(null);
+                    setError(null);
                   }}
                   className="text-[11px] text-blue-600 dark:text-blue-400 hover:underline flex items-center gap-1"
                 >
-                  <Calendar className="w-3 h-3" />
+                  <Calendar className="w-3 h-3" aria-hidden="true" />
                   <span>Use Today&apos;s Date</span>
                 </button>
               </div>
               <input
+                id="export-preferences-filename"
                 type="text"
                 value={filename}
                 onChange={e => {
                   const val = e.target.value;
                   setFilename(val);
-                  setUseAutoDate(val.trim() === buildDatedPreferencesFilename());
+                  setUseAutoDate(val.trim() === settingsManager.buildDatedPreferencesFilename());
                   setOverwritePending(null);
+                  setError(null);
                 }}
-                placeholder={buildDatedPreferencesFilename()}
+                placeholder={settingsManager.buildDatedPreferencesFilename()}
                 className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-slate-900 dark:text-white font-mono text-xs focus:outline-none focus:ring-2 focus:ring-blue-500/50"
               />
               <label className="flex items-center gap-2 text-[11px] text-slate-600 dark:text-zinc-400 cursor-pointer pt-0.5">
@@ -433,8 +468,9 @@ export const PreferencesExportModal: React.FC<PreferencesExportModalProps> = ({
                     const checked = e.target.checked;
                     setUseAutoDate(checked);
                     if (checked) {
-                      setFilename(buildDatedPreferencesFilename());
+                      setFilename(settingsManager.buildDatedPreferencesFilename());
                       setOverwritePending(null);
+                      setError(null);
                     }
                   }}
                   className="rounded border-slate-300 dark:border-zinc-600 text-blue-600 focus:ring-blue-500"
@@ -445,7 +481,8 @@ export const PreferencesExportModal: React.FC<PreferencesExportModalProps> = ({
 
             {/* Destination Preview */}
             <div className="px-3 py-2 rounded-lg bg-slate-100 dark:bg-zinc-900/70 border border-slate-200 dark:border-zinc-800 text-[11px] font-mono text-slate-600 dark:text-zinc-400 break-all">
-              Destination: <strong className="text-slate-900 dark:text-zinc-200">{fullTargetPreview}</strong>
+              Destination:{' '}
+              <strong className="text-slate-900 dark:text-zinc-200">{fullTargetPreview}</strong>
             </div>
 
             {/* Read-only / Disconnected Info */}
@@ -461,10 +498,13 @@ export const PreferencesExportModal: React.FC<PreferencesExportModalProps> = ({
             {overwritePending && (
               <div className="p-3.5 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-300 dark:border-red-500/40 space-y-2.5">
                 <div className="flex items-start gap-2 text-red-900 dark:text-red-100">
-                  <AlertTriangle className="w-4 h-4 text-red-600 dark:text-red-400 shrink-0 mt-0.5" />
+                  <AlertTriangle className="w-4 h-4 text-red-600 dark:text-red-400 shrink-0 mt-0.5" aria-hidden="true" />
                   <div className="text-xs leading-relaxed">
                     <strong>File already exists:</strong>{' '}
-                    <span className="font-mono">{provider}/{overwritePending.relativePath}</span> already exists on your cloud drive. Do you want to overwrite it?
+                    <span className="font-mono">
+                      {provider}/{overwritePending.relativePath}
+                    </span>{' '}
+                    already exists on your cloud drive. Do you want to overwrite it?
                   </div>
                 </div>
                 <div className="flex items-center justify-end gap-2">
@@ -480,13 +520,13 @@ export const PreferencesExportModal: React.FC<PreferencesExportModalProps> = ({
                     type="button"
                     disabled={isCheckingOrSaving}
                     onClick={() => {
-                      const cleanFolder = folderPath.trim().replace(/^\/+|\/+$/g, '');
-                      const finalFilename = normalizeFilename(filename);
-                      if (finalFilename) {
+                      const cleanFolder = preferencesTransferService.sanitizeFolderPath(folderPath);
+                      const validation = preferencesTransferService.validateExportFilename(filename);
+                      if (validation.valid) {
                         executeCloudSave(
                           overwritePending.relativePath,
                           cleanFolder,
-                          finalFilename,
+                          validation.filename,
                           overwritePending.fileId
                         );
                       }
@@ -516,7 +556,7 @@ export const PreferencesExportModal: React.FC<PreferencesExportModalProps> = ({
               className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-800 hover:bg-slate-100 dark:hover:bg-zinc-700 text-slate-700 dark:text-zinc-200 font-medium flex items-center gap-1.5 transition"
               title="Download preferences JSON directly to your computer"
             >
-              <Laptop className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+              <Laptop className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" aria-hidden="true" />
               <span>Download to Computer (.json)</span>
             </button>
 
@@ -530,14 +570,20 @@ export const PreferencesExportModal: React.FC<PreferencesExportModalProps> = ({
               </button>
               <button
                 type="button"
-                disabled={!isBridgeConnected || isReadOnly || !canSave || isCheckingOrSaving || Boolean(overwritePending)}
+                disabled={
+                  !isBridgeConnected ||
+                  isReadOnly ||
+                  !canSave ||
+                  isCheckingOrSaving ||
+                  Boolean(overwritePending)
+                }
                 onClick={handleCloudExport}
                 className="px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-45 text-white font-semibold flex items-center gap-1.5 transition"
               >
                 {isCheckingOrSaving ? (
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
                 ) : (
-                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
                 )}
                 <span>Export</span>
               </button>
@@ -550,7 +596,7 @@ export const PreferencesExportModal: React.FC<PreferencesExportModalProps> = ({
       <CloudFolderPickerModal
         isOpen={isFolderPickerOpen}
         title="Choose Export Cloud Folder"
-        availableDrives={availableDrives.length > 0 ? availableDrives : [provider]}
+        availableDrives={driveOptions}
         initialProvider={provider}
         initialFolder={folderPath}
         listDriveEntries={listDriveEntries}

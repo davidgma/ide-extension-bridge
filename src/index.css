@@ -1,26 +1,38 @@
 /**
  * Global Tailwind CSS v4 entry and Light/Dark theme base rules.
  * Uses `@custom-variant dark` so Tailwind `dark:` utilities follow the `.dark` class
- * toggled on `<html>` by useIdeSettings rather than only OS media preferences.
+ * toggled on `<html>` by SettingsManager rather than only OS media preferences.
+ * Preserves full text selection (`select-auto`) across the entire workspace.
  *
  * Official Documentation:
  * - Tailwind CSS v4 Dark Mode: https://tailwindcss.com/docs/dark-mode#toggling-dark-mode-manually
+ * - CSS Scrollbars Styling (MDN): https://developer.mozilla.org/en-US/docs/Web/CSS/CSS_scrollbars_styling
  */
 @import "tailwindcss";
 
 @custom-variant dark (&:where(.dark, .dark *));
 
 @layer base {
+  html {
+    scrollbar-width: thin;
+    scrollbar-color: rgba(100, 116, 139, 0.35) transparent;
+  }
+
+  html.dark {
+    scrollbar-color: rgba(255, 255, 255, 0.2) transparent;
+  }
+
   body {
     @apply bg-slate-50 text-slate-900 dark:bg-[#1e1e1e] dark:text-[#cccccc] font-sans antialiased overflow-hidden select-auto;
     margin: 0;
     padding: 0;
     height: 100vh;
-    width: 100vw;
+    height: 100dvh;
+    width: 100%;
   }
 }
 
-/* Custom scrollbars for file tree, tabs, and panels */
+/* Custom WebKit scrollbars for file tree, tabs, and panels */
 ::-webkit-scrollbar {
   width: 8px;
   height: 8px;

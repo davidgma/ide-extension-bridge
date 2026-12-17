@@ -1,12 +1,9 @@
 /**
  * Workspace File Explorer Sidebar (H2_CLOUD_BRIDGE v1.6).
- * Displays folders (including empty & lazily-loaded subdirectories where childrenLoaded === false)
- * and files from H2_WORKSPACE_TREE / H2_LIST_FOLDER_RES.
- * Supports nested file & folder creation (H2_SAVE_FILE_REQ / H2_CREATE_FOLDER_REQ),
- * dedicated deletion (H2_DELETE_FILE_REQ / H2_DELETE_FOLDER_REQ), same-drive drag & drop / inline
- * rename (H2_MOVE_FILE_REQ / H2_MOVE_FOLDER_REQ), multi-drive switching, and read-only enforcement.
- * Detached open tabs (hiddenFromExplorer === true) are excluded here so they stay open in the tab bar
- * without cluttering another drive's tree.
+ *
+ * Orchestrates drive switching, workspace search filtering, inline file/folder creation,
+ * move/rename collision prompts, progressive folder loading, and root drag-and-drop,
+ * delegating pure tree logic to `explorerTreeController` and row rendering to `SidebarTreeNode`.
  *
  * Official Documentation:
  * - React: https://react.dev/reference/react
@@ -14,37 +11,20 @@
  * - HTML Drag and Drop API: https://developer.mozilla.org/en-US/docs/Web/API/HTML_Drag_and_Drop_API
  */
 
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import {
-  Folder,
-  FolderOpen,
-  File,
-  FileCode,
-  FileText,
-  FileJson,
-  Code2,
-  Terminal,
-  Database,
-  Image as ImageIcon,
-  Film,
-  Music,
-  FileArchive,
   Plus,
   FolderPlus,
   Upload,
   Search,
-  ChevronRight,
-  ChevronDown,
   ChevronsUpDown,
   ChevronsDownUp,
   FolderTree,
-  Trash2,
-  Edit2,
   HardDrive,
   RotateCw,
   EyeOff,
   Lock,
-  AlertTriangle,
+  X,
 } from 'lucide-react';
 import {
   CloudFile,
@@ -55,14 +35,17 @@ import {
   SelectedExplorerFolder,
 } from '../types/ide';
 import {
-  getFileExtension,
-  isImageFile,
-  isVideoFile,
-  isAudioFile,
-  isPdfFile,
-  isKnownBinaryExtension,
-  buildFileTree,
-} from '../utils/fileSystem';
+  DropInvalidReason,
+  ExplorerDraggingItem,
+  explorerTreeController,
+} from '../core/ExplorerTreeController';
+import {
+  SidebarMoveConflict,
+  SidebarMoveConflictBanner,
+} from './SidebarMoveConflictBanner';
+import { RenamingFolderState, SidebarTreeNode } from './SidebarTreeNode';
+
+export type { SidebarMoveConflict };
 
 export interface SidebarFolderActionSignal {
   action: 'collapse' | 'expand-lazy' | 'expand-full';
@@ -74,26 +57,6 @@ export interface SidebarNavigateFolderSignal {
   path: string;
   expand?: boolean;
   nonce: number;
-}
-
-export interface SidebarMoveConflict {
-  itemType: 'file' | 'folder';
-  provider: CloudProvider;
-  driveRoot: boolean;
-  itemId?: string;
-  oldRelativePath: string;
-  targetRelativePath: string;
-  suggestedRelativePath: string;
-  errorMessage: string;
-}
-
-interface DraggingItem {
-  itemType: 'file' | 'folder';
-  id?: string;
-  path: string;
-  name: string;
-  parentPath: string;
-  provider: CloudProvider;
 }
 
 interface SidebarProps {
@@ -129,7 +92,12 @@ interface SidebarProps {
   onDeleteFile: (fileId: string) => void;
   onDeleteFolder: (folderPath: string, folderId?: string, folderProvider?: CloudProvider) => void;
   onRenameFile: (fileId: string, newPath: string) => void;
-  onRenameFolder: (folderPath: string, newFolderPath: string, folderId?: string, folderProvider?: CloudProvider) => void;
+  onRenameFolder: (
+    folderPath: string,
+    newFolderPath: string,
+    folderId?: string,
+    folderProvider?: CloudProvider
+  ) => void;
   onMoveItem: (params: {
     itemType: 'file' | 'folder';
     sourcePath: string;
@@ -191,6 +159,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const [isFullExpanding, setIsFullExpanding] = useState(false);
   const fullExpandCountRef = useRef(0);
   const folderRowRefs = useRef<Record<string, HTMLDivElement | null>>({});
+
   const [showNewFileInput, setShowNewFileInput] = useState(false);
   const [showNewFolderInput, setShowNewFolderInput] = useState(false);
   const [newPathInput, setNewPathInput] = useState('');
@@ -198,86 +167,62 @@ export const Sidebar: React.FC<SidebarProps> = ({
     parentFolderId?: string;
     parentProvider?: CloudProvider;
   } | null>(null);
+
   const [renamingId, setRenamingId] = useState<string | null>(null);
-  const [renamingFolder, setRenamingFolder] = useState<{
-    path: string;
-    folderId?: string;
-    provider?: CloudProvider;
-  } | null>(null);
+  const [renamingFolder, setRenamingFolder] = useState<RenamingFolderState | null>(null);
   const [renameInput, setRenameInput] = useState('');
   const [confirmDeleteKey, setConfirmDeleteKey] = useState<string | null>(null);
-  const [draggingItem, setDraggingItem] = useState<DraggingItem | null>(null);
-  const [dropTargetPath, setDropTargetPath] = useState<string | null>(null);
-  const [dropInvalidReason, setDropInvalidReason] = useState<
-    'same-parent' | 'self-or-child' | 'cross-drive' | null
-  >(null);
-  const [conflictRenameInput, setConflictRenameInput] = useState('');
 
-  // Count visible Explorer files (exclude untitled scratchpads and detached open tabs from other drives/deletes)
-  const fileCount = React.useMemo(
-    () =>
-      files.filter(
-        f =>
-          !f.isDirectory &&
-          !f.isUntitled &&
-          !f.hiddenFromExplorer &&
-          (!selectedDrive || selectedDrive === 'all' || !f.cloudProvider || f.cloudProvider === selectedDrive)
-      ).length,
+  const [draggingItem, setDraggingItem] = useState<ExplorerDraggingItem | null>(null);
+  const [dropTargetPath, setDropTargetPath] = useState<string | null>(null);
+  const [dropInvalidReason, setDropInvalidReason] = useState<DropInvalidReason | null>(null);
+
+  // Scope Explorer items strictly to the active drive (excluding untitled & detached tabs)
+  const driveVisibleItems = useMemo(
+    () => explorerTreeController.getDriveVisibleItems(files, selectedDrive),
     [files, selectedDrive]
   );
 
-  const connectedDrives = React.useMemo(() => {
-    if (!drives) return [];
-    return Object.entries(drives).filter(([, status]) => status?.connected);
-  }, [drives]);
-
-  // Filter files by active drive & search term (untitled & detached hiddenFromExplorer files stay in the tab bar only)
-  const filteredFiles = React.useMemo(
-    () =>
-      files.filter(
-        f =>
-          !f.isUntitled &&
-          !f.hiddenFromExplorer &&
-          (!selectedDrive || selectedDrive === 'all' || !f.cloudProvider || f.cloudProvider === selectedDrive) &&
-          (!searchTerm ||
-            f.path.toLowerCase().includes(searchTerm.toLowerCase()) ||
-            f.name.toLowerCase().includes(searchTerm.toLowerCase()))
-      ),
-    [files, selectedDrive, searchTerm]
+  const fileCount = useMemo(
+    () => explorerTreeController.countVisibleFiles(driveVisibleItems),
+    [driveVisibleItems]
   );
 
-  const fileTree = React.useMemo(() => buildFileTree(filteredFiles), [filteredFiles]);
+  const connectedDrives = useMemo(
+    () => explorerTreeController.getConnectedDrives(drives),
+    [drives]
+  );
 
-  // Reset folder overrides when default folder state preference, provider, or workspace changes
+  const fileTree = useMemo(
+    () => explorerTreeController.buildFilteredTree(driveVisibleItems, searchTerm),
+    [driveVisibleItems, searchTerm]
+  );
+
+  // Reset folder overrides when default folder preference, provider, or workspace changes
   useEffect(() => {
     setFolderOpenOverrides({});
     setIsFullExpanding(false);
     fullExpandCountRef.current = 0;
   }, [defaultFoldersExpanded, cloudProvider, workspaceName]);
 
-  // Programmatically expand ancestors & scroll to a target folder (e.g. "Monarch IDE" shortcut -> tmp)
-  // Placed AFTER the reset effect above so overrides aren't cleared on workspace switch.
+  // Programmatically expand ancestors & scroll to a target folder (placed AFTER reset effect).
   // Never calls .focus() on DOM elements so keyboard cursor stays inside Monaco editor.
   useEffect(() => {
     if (!navigateToFolderSignal) return;
-    const cleanPath = navigateToFolderSignal.path.replace(/^\/+|\/+$/g, '');
+    const cleanPath = explorerTreeController.sanitizeUserPath(navigateToFolderSignal.path);
     if (!cleanPath) return;
 
-    const segments = cleanPath.split('/').filter(Boolean);
+    const ancestors = explorerTreeController.getAncestorPaths(cleanPath);
     const expandUpdates: Record<string, boolean> = {};
-    let accum = '';
-    for (const seg of segments) {
-      accum = accum ? `${accum}/${seg}` : seg;
-      if (navigateToFolderSignal.expand !== false || accum !== cleanPath) {
-        expandUpdates[accum] = true;
+    for (const ancestorPath of ancestors) {
+      if (navigateToFolderSignal.expand !== false || ancestorPath !== cleanPath) {
+        expandUpdates[ancestorPath] = true;
       }
     }
 
     setFolderOpenOverrides(prev => ({ ...prev, ...expandUpdates }));
 
-    let ancestorPath = '';
-    for (const seg of segments) {
-      ancestorPath = ancestorPath ? `${ancestorPath}/${seg}` : seg;
+    for (const ancestorPath of ancestors) {
       const dirItem = files.find(
         f =>
           f.isDirectory &&
@@ -299,93 +244,47 @@ export const Sidebar: React.FC<SidebarProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [navigateToFolderSignal?.nonce]);
 
-  // Sync suggested path whenever a new move/rename collision occurs
-  useEffect(() => {
-    if (moveConflict) {
-      setConflictRenameInput(moveConflict.suggestedRelativePath);
-    } else {
-      setConflictRenameInput('');
-    }
-  }, [moveConflict]);
-
   const isFolderCurrentlyExpanded = useCallback(
-    (node: FileTreeNode): boolean => {
-      if (Object.prototype.hasOwnProperty.call(folderOpenOverrides, node.path)) {
-        return folderOpenOverrides[node.path];
-      }
-      if (node.file?.childrenLoaded === false) {
-        return false;
-      }
-      return defaultFoldersExpanded;
-    },
+    (node: FileTreeNode): boolean =>
+      explorerTreeController.isFolderExpanded(node, folderOpenOverrides, defaultFoldersExpanded),
     [folderOpenOverrides, defaultFoldersExpanded]
   );
 
-  // Progressively expand and fetch nested unloaded lazy folders when "Expand All - Full" is active
+  // Progressively expand & fetch nested unloaded folders strictly within the active drive
   useEffect(() => {
     if (!isFullExpanding) return;
 
-    const unloadedFolders = files.filter(
-      f => f.isDirectory && f.childrenLoaded === false && !f.isLoadingChildren
+    const nextStep = explorerTreeController.computeNextFullExpandBatch(
+      driveVisibleItems,
+      fullExpandCountRef.current
     );
-    const anyLoading = files.some(f => f.isDirectory && f.isLoadingChildren);
 
-    if (unloadedFolders.length > 0 && fullExpandCountRef.current < 40) {
-      const remainingBudget = 40 - fullExpandCountRef.current;
-      const batch = unloadedFolders.slice(0, Math.min(6, remainingBudget));
-      fullExpandCountRef.current += batch.length;
-
-      setFolderOpenOverrides(prev => {
-        const next = { ...prev };
-        batch.forEach(folder => {
-          next[folder.path] = true;
-        });
-        return next;
-      });
-
-      batch.forEach(folder => {
-        onExpandFolder(folder);
-      });
-    } else if (!anyLoading) {
+    if (nextStep.batch.length > 0) {
+      fullExpandCountRef.current += nextStep.batch.length;
+      setFolderOpenOverrides(prev => ({ ...prev, ...nextStep.overrides }));
+      nextStep.batch.forEach(folder => onExpandFolder(folder));
+    } else if (nextStep.shouldStop) {
       setIsFullExpanding(false);
     }
-  }, [isFullExpanding, files, onExpandFolder]);
+  }, [isFullExpanding, driveVisibleItems, onExpandFolder]);
 
   const handleCollapseAll = useCallback(() => {
     setIsFullExpanding(false);
     fullExpandCountRef.current = 0;
-    const next: Record<string, boolean> = {};
-    files.forEach(item => {
-      if (item.isDirectory) {
-        next[item.path] = false;
-      }
-    });
-    setFolderOpenOverrides(next);
-  }, [files]);
+    setFolderOpenOverrides(explorerTreeController.buildCollapseAllOverrides(driveVisibleItems));
+  }, [driveVisibleItems]);
 
   const handleExpandAllLazy = useCallback(() => {
     setIsFullExpanding(false);
     fullExpandCountRef.current = 0;
-    const next: Record<string, boolean> = {};
-    files.forEach(item => {
-      if (item.isDirectory && item.childrenLoaded !== false) {
-        next[item.path] = true;
-      }
-    });
-    setFolderOpenOverrides(next);
-  }, [files]);
+    setFolderOpenOverrides(explorerTreeController.buildExpandAllLazyOverrides(driveVisibleItems));
+  }, [driveVisibleItems]);
 
   const handleExpandAllFull = useCallback(() => {
-    const next: Record<string, boolean> = {};
-    files.forEach(item => {
-      if (item.isDirectory) {
-        next[item.path] = true;
-      }
-    });
-    setFolderOpenOverrides(next);
+    setFolderOpenOverrides(explorerTreeController.buildExpandAllFullOverrides(driveVisibleItems));
     fullExpandCountRef.current = 0;
     setIsFullExpanding(true);
-  }, [files]);
+  }, [driveVisibleItems]);
 
   // Allow Command Palette actions to trigger Sidebar expand/collapse directly
   useEffect(() => {
@@ -410,7 +309,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
     const currentlyExpanded = isFolderCurrentlyExpanded(node);
 
-    // If deeper folder contents were not loaded yet (childrenLoaded === false), trigger H2_LIST_FOLDER_REQ
+    // If deeper folder contents were not loaded yet, trigger H2_LIST_FOLDER_REQ
     if (!currentlyExpanded && folderFile && folderFile.childrenLoaded === false) {
       setFolderOpenOverrides(prev => ({ ...prev, [node.path]: true }));
       if (!folderFile.isLoadingChildren) {
@@ -425,532 +324,57 @@ export const Sidebar: React.FC<SidebarProps> = ({
     }));
   };
 
-  const getFileIcon = (filename: string) => {
-    const ext = getFileExtension(filename);
-    if (isPdfFile(filename)) return <FileText className="w-3.5 h-3.5 text-red-600 dark:text-red-400 shrink-0" />;
-    if (isAudioFile(filename)) return <Music className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0" />;
-    if (isImageFile(filename)) return <ImageIcon className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />;
-    if (isVideoFile(filename)) return <Film className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0" />;
-    if (isKnownBinaryExtension(filename)) return <FileArchive className="w-3.5 h-3.5 text-slate-600 dark:text-zinc-300 shrink-0" />;
-    if (['ts', 'tsx'].includes(ext)) return <Code2 className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0" />;
-    if (['js', 'jsx'].includes(ext)) return <FileCode className="w-3.5 h-3.5 text-red-600 dark:text-red-400 shrink-0" />;
-    if (['json'].includes(ext)) return <FileJson className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />;
-    if (['css', 'scss'].includes(ext)) return <FileCode className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400 shrink-0" />;
-    if (['md', 'markdown'].includes(ext)) return <FileText className="w-3.5 h-3.5 text-teal-600 dark:text-teal-400 shrink-0" />;
-    if (['sql'].includes(ext)) return <Database className="w-3.5 h-3.5 text-blue-600 dark:text-blue-300 shrink-0" />;
-    if (['py'].includes(ext)) return <FileCode className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-300 shrink-0" />;
-    if (['sh', 'bash'].includes(ext)) return <Terminal className="w-3.5 h-3.5 text-green-600 dark:text-green-400 shrink-0" />;
-    return <File className="w-3.5 h-3.5 text-slate-500 dark:text-zinc-400 shrink-0" />;
+  const closeInlineCreateForms = () => {
+    setShowNewFileInput(false);
+    setShowNewFolderInput(false);
+    setNewPathInput('');
+    setNewFolderContext(null);
   };
 
   const handleCreateFileSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    const cleaned = newPathInput.trim().replace(/^\/+/, '');
+    const cleaned = explorerTreeController.sanitizeUserPath(newPathInput);
     if (!cleaned) return;
     onCreateFile(cleaned, '');
-    setNewPathInput('');
-    setNewFolderContext(null);
-    setShowNewFileInput(false);
+    closeInlineCreateForms();
   };
 
   const handleCreateFolderSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    const cleaned = newPathInput.trim().replace(/^\/+|\/+$/g, '');
+    const cleaned = explorerTreeController.sanitizeUserPath(newPathInput);
     if (!cleaned) return;
     onCreateFolder(cleaned, newFolderContext?.parentFolderId, newFolderContext?.parentProvider);
-    setNewPathInput('');
-    setNewFolderContext(null);
-    setShowNewFolderInput(false);
+    closeInlineCreateForms();
   };
 
-  const handleRenameSubmit = (fileId: string) => {
-    const cleaned = renameInput.trim().replace(/^\/+|\/+$/g, '');
+  const cancelInlineRename = () => {
     setRenamingId(null);
+    setRenamingFolder(null);
     setRenameInput('');
-    if (!cleaned) return;
+  };
+
+  const handleCommitRenameFile = (fileId: string, originalPath: string) => {
+    const cleaned = explorerTreeController.sanitizeUserPath(renameInput);
+    cancelInlineRename();
+    if (!cleaned || cleaned === originalPath) return;
     onRenameFile(fileId, cleaned);
   };
 
-  const handleRenameFolderSubmit = (folderPath: string, folderId?: string, folderProvider?: CloudProvider) => {
-    const cleaned = renameInput.trim().replace(/^\/+|\/+$/g, '');
-    setRenamingFolder(null);
-    setRenameInput('');
+  const handleCommitRenameFolder = (
+    folderPath: string,
+    folderId?: string,
+    folderProvider?: CloudProvider
+  ) => {
+    const cleaned = explorerTreeController.sanitizeUserPath(renameInput);
+    cancelInlineRename();
     if (!cleaned || cleaned === folderPath) return;
     onRenameFolder(folderPath, cleaned, folderId, folderProvider);
-  };
-
-  const getParentPath = (itemPath: string) => {
-    const idx = itemPath.lastIndexOf('/');
-    return idx >= 0 ? itemPath.slice(0, idx) : '';
-  };
-
-  const getNodeProvider = (node: FileTreeNode): CloudProvider => {
-    if (node.file?.cloudProvider) return node.file.cloudProvider;
-    if (node.children) {
-      for (const child of node.children) {
-        const p = getNodeProvider(child);
-        if (p) return p;
-      }
-    }
-    return selectedDrive && selectedDrive !== 'all' ? selectedDrive : cloudProvider;
-  };
-
-  const evaluateDropTarget = (
-    dragItem: DraggingItem,
-    targetFolderPath: string,
-    targetProvider: CloudProvider
-  ): { valid: boolean; reason?: 'same-parent' | 'self-or-child' | 'cross-drive' } => {
-    if (targetProvider && dragItem.provider && targetProvider !== dragItem.provider) {
-      return { valid: false, reason: 'cross-drive' };
-    }
-    if (dragItem.parentPath === targetFolderPath) {
-      return { valid: false, reason: 'same-parent' };
-    }
-    if (
-      dragItem.itemType === 'folder' &&
-      targetFolderPath &&
-      (targetFolderPath === dragItem.path || targetFolderPath.startsWith(`${dragItem.path}/`))
-    ) {
-      return { valid: false, reason: 'self-or-child' };
-    }
-    return { valid: true };
   };
 
   const clearDragState = () => {
     setDraggingItem(null);
     setDropTargetPath(null);
     setDropInvalidReason(null);
-  };
-
-  // Recursive Tree Rendering
-  const renderTree = (nodes: FileTreeNode[], depth = 0) => {
-    return nodes.map(node => {
-      const isFolder = node.isDirectory;
-      const isLazyUnloaded = Boolean(isFolder && node.file?.childrenLoaded === false);
-      const isCollapsed = isFolder
-        ? searchTerm.trim()
-          ? false
-          : !isFolderCurrentlyExpanded(node)
-        : false;
-      const isLoadingChildren = Boolean(node.file?.isLoadingChildren);
-      const isFileActive = !isFolder && node.file && node.file.id === activeFileId;
-      const isDirty = !isFolder && node.file?.isDirty;
-      const isUnloaded = !isFolder && node.file?.contentLoaded === false;
-      const deleteKey = isFolder ? `dir:${node.path}` : `file:${node.file?.id}`;
-      const isConfirmingDelete = confirmDeleteKey === deleteKey;
-
-      if (isFolder) {
-        const folderProvider = getNodeProvider(node);
-        const isRenamingThisFolder = renamingFolder?.path === node.path && !isReadOnly;
-        const isDropTarget = dropTargetPath === node.path;
-        const isFolderSelected = Boolean(
-          selectedFolder &&
-            selectedFolder.path === node.path &&
-            (!selectedFolder.provider || selectedFolder.provider === folderProvider)
-        );
-        const folderRowKey = `${folderProvider}:${node.path}`;
-
-        return (
-          <div key={`dir-${node.path}`} className="select-auto">
-            {isRenamingThisFolder ? (
-              <form
-                onSubmit={e => {
-                  e.preventDefault();
-                  handleRenameFolderSubmit(
-                    node.path,
-                    renamingFolder?.folderId ?? node.file?.folderId,
-                    renamingFolder?.provider ?? folderProvider
-                  );
-                }}
-                style={{ paddingLeft: `${depth * 14 + 10}px` }}
-                className="flex items-center gap-1 py-1 pr-2 bg-slate-200 dark:bg-zinc-800"
-              >
-                <Folder className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0" />
-                <input
-                  type="text"
-                  value={renameInput}
-                  onChange={e => setRenameInput(e.target.value)}
-                  onKeyDown={e => {
-                    if (e.key === 'Escape') {
-                      e.stopPropagation();
-                      setRenamingFolder(null);
-                      setRenameInput('');
-                    }
-                  }}
-                  autoFocus
-                  className="w-full bg-white dark:bg-zinc-900 border border-blue-500 text-slate-900 dark:text-white text-xs px-1.5 py-0.5 rounded outline-none font-mono"
-                  onBlur={() =>
-                    handleRenameFolderSubmit(
-                      node.path,
-                      renamingFolder?.folderId ?? node.file?.folderId,
-                      renamingFolder?.provider ?? folderProvider
-                    )
-                  }
-                />
-              </form>
-            ) : (
-              <div
-                ref={el => {
-                  if (el) {
-                    folderRowRefs.current[folderRowKey] = el;
-                  } else {
-                    delete folderRowRefs.current[folderRowKey];
-                  }
-                }}
-                draggable={!isReadOnly && canMoveFolders && !isConfirmingDelete}
-                onDragStart={e => {
-                  if (isReadOnly || !canMoveFolders) return;
-                  e.stopPropagation();
-                  setDraggingItem({
-                    itemType: 'folder',
-                    id: node.file?.folderId,
-                    path: node.path,
-                    name: node.name,
-                    parentPath: getParentPath(node.path),
-                    provider: folderProvider,
-                  });
-                  e.dataTransfer.effectAllowed = 'move';
-                  e.dataTransfer.setData('text/plain', node.path);
-                }}
-                onDragEnd={clearDragState}
-                onDragOver={e => {
-                  if (!draggingItem || isReadOnly) return;
-                  e.preventDefault();
-                  e.stopPropagation();
-                  const evalResult = evaluateDropTarget(draggingItem, node.path, folderProvider);
-                  setDropTargetPath(node.path);
-                  setDropInvalidReason(evalResult.reason || null);
-                  e.dataTransfer.dropEffect =
-                    evalResult.valid || evalResult.reason === 'cross-drive' ? 'move' : 'none';
-                }}
-                onDragLeave={e => {
-                  e.stopPropagation();
-                  if (dropTargetPath === node.path) {
-                    setDropTargetPath(null);
-                    setDropInvalidReason(null);
-                  }
-                }}
-                onDrop={e => {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  const currentDrag = draggingItem;
-                  clearDragState();
-                  if (!currentDrag || isReadOnly) return;
-
-                  const evalResult = evaluateDropTarget(currentDrag, node.path, folderProvider);
-                  if (evalResult.reason === 'cross-drive') {
-                    onCrossDriveDropBlocked?.(currentDrag.provider, folderProvider);
-                    return;
-                  }
-                  if (!evalResult.valid) return;
-
-                  onMoveItem({
-                    itemType: currentDrag.itemType,
-                    sourcePath: currentDrag.path,
-                    targetFolderPath: node.path,
-                    itemId: currentDrag.id,
-                    sourceProvider: currentDrag.provider,
-                    targetProvider: folderProvider,
-                  });
-                }}
-                onClick={() => handleToggleFolder(node, folderProvider)}
-                style={{ paddingLeft: `${depth * 14 + 10}px` }}
-                className={`flex items-center justify-between py-1 pr-2 cursor-pointer text-xs group transition-colors ${
-                  isDropTarget
-                    ? dropInvalidReason
-                      ? 'bg-red-50 dark:bg-red-950/40 ring-1 ring-inset ring-red-500/70 text-red-700 dark:text-red-300'
-                      : 'bg-emerald-50 dark:bg-emerald-950/50 ring-1 ring-inset ring-emerald-500 text-emerald-900 dark:text-emerald-200'
-                    : isFolderSelected
-                      ? 'bg-blue-50 dark:bg-blue-950/45 text-blue-800 dark:text-blue-200 border-l-2 border-blue-600 dark:border-blue-400'
-                      : 'hover:bg-slate-200/70 dark:hover:bg-zinc-800/60 text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-200'
-                }`}
-                title={
-                  isLazyUnloaded
-                    ? `${node.path} — Click to load folder contents (H2_LIST_FOLDER_REQ)`
-                    : node.path
-                }
-              >
-                <div className="flex items-center gap-1.5 truncate">
-                  {isLoadingChildren ? (
-                    <RotateCw className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 animate-spin shrink-0" />
-                  ) : isCollapsed ? (
-                    <ChevronRight className="w-3.5 h-3.5 text-slate-400 dark:text-zinc-500 shrink-0" />
-                  ) : (
-                    <ChevronDown className="w-3.5 h-3.5 text-slate-400 dark:text-zinc-500 shrink-0" />
-                  )}
-                  {isCollapsed ? (
-                    <Folder className="w-3.5 h-3.5 text-blue-600/80 dark:text-blue-400/80 shrink-0" />
-                  ) : (
-                    <FolderOpen className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0" />
-                  )}
-                  <span className="truncate font-medium text-slate-800 dark:text-zinc-300 text-[11.5px]">
-                    {node.name}
-                  </span>
-                  {isLazyUnloaded && (
-                    <span className="text-[9px] font-mono text-blue-600 dark:text-blue-400/80 shrink-0">
-                      ...
-                    </span>
-                  )}
-                  {isDropTarget && dropInvalidReason === 'cross-drive' && (
-                    <span className="text-[9.5px] font-mono text-red-600 dark:text-red-400 shrink-0">
-                      (cross-drive blocked)
-                    </span>
-                  )}
-                </div>
-
-                {!isReadOnly && (
-                  <div className="flex items-center gap-1 shrink-0">
-                    {isConfirmingDelete ? (
-                      <div
-                        className="flex items-center gap-1"
-                        onClick={e => e.stopPropagation()}
-                      >
-                        <button
-                          onClick={() => {
-                            setConfirmDeleteKey(null);
-                            onDeleteFolder(node.path, node.file?.folderId, folderProvider);
-                          }}
-                          className="px-1.5 py-0.5 rounded bg-red-600 hover:bg-red-500 text-white text-[10px] font-semibold"
-                        >
-                          Delete
-                        </button>
-                        <button
-                          onClick={() => setConfirmDeleteKey(null)}
-                          className="px-1 py-0.5 rounded bg-slate-200 dark:bg-zinc-700 text-slate-800 dark:text-zinc-200 text-[10px]"
-                        >
-                          Cancel
-                        </button>
-                      </div>
-                    ) : (
-                      <div className="opacity-0 group-hover:opacity-100 flex items-center gap-1 transition-opacity">
-                        {canCreateFiles && (
-                          <button
-                            type="button"
-                            onClick={e => {
-                              e.stopPropagation();
-                              setShowNewFileInput(true);
-                              setShowNewFolderInput(false);
-                              setNewFolderContext(null);
-                              setNewPathInput(`${node.path}/`);
-                            }}
-                            className="p-1 hover:text-emerald-600 dark:hover:text-emerald-400 rounded hover:bg-slate-200 dark:hover:bg-zinc-700/60"
-                            title={`New file inside ${node.path}`}
-                          >
-                            <Plus className="w-3 h-3" />
-                          </button>
-                        )}
-                        {canCreateFolders && (
-                          <button
-                            type="button"
-                            onClick={e => {
-                              e.stopPropagation();
-                              setShowNewFolderInput(true);
-                              setShowNewFileInput(false);
-                              setNewFolderContext({
-                                parentFolderId: node.file?.folderId,
-                                parentProvider: folderProvider,
-                              });
-                              setNewPathInput(`${node.path}/`);
-                            }}
-                            className="p-1 hover:text-blue-600 dark:hover:text-blue-400 rounded hover:bg-slate-200 dark:hover:bg-zinc-700/60"
-                            title={`New subfolder inside ${node.path}`}
-                          >
-                            <FolderPlus className="w-3 h-3" />
-                          </button>
-                        )}
-                        {canMoveFolders && (
-                          <button
-                            type="button"
-                            onClick={e => {
-                              e.stopPropagation();
-                              setRenamingFolder({
-                                path: node.path,
-                                folderId: node.file?.folderId,
-                                provider: folderProvider,
-                              });
-                              setRenamingId(null);
-                              setRenameInput(node.path);
-                            }}
-                            className="p-1 hover:text-slate-950 dark:hover:text-white rounded hover:bg-slate-200 dark:hover:bg-zinc-700/60"
-                            title="Rename or move folder"
-                          >
-                            <Edit2 className="w-3 h-3" />
-                          </button>
-                        )}
-                        {canDeleteFolders && (
-                          <button
-                            onClick={e => {
-                              e.stopPropagation();
-                              setConfirmDeleteKey(deleteKey);
-                            }}
-                            className="p-1 hover:text-red-600 dark:hover:text-red-400 rounded hover:bg-slate-200 dark:hover:bg-zinc-700/60"
-                            title="Delete folder"
-                          >
-                            <Trash2 className="w-3 h-3" />
-                          </button>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                )}
-              </div>
-            )}
-
-            {!isCollapsed && node.children && node.children.length > 0 && (
-              <div>{renderTree(node.children, depth + 1)}</div>
-            )}
-          </div>
-        );
-      }
-
-      // File node
-      const file = node.file;
-      if (!file) return null;
-
-      if (renamingId === file.id && !isReadOnly) {
-        return (
-          <form
-            key={node.path}
-            onSubmit={e => {
-              e.preventDefault();
-              handleRenameSubmit(file.id);
-            }}
-            className="flex items-center gap-1 py-1 px-3 bg-slate-200 dark:bg-zinc-800"
-          >
-            <input
-              type="text"
-              value={renameInput}
-              onChange={e => setRenameInput(e.target.value)}
-              onKeyDown={e => {
-                if (e.key === 'Escape') {
-                  e.stopPropagation();
-                  setRenamingId(null);
-                  setRenameInput('');
-                }
-              }}
-              autoFocus
-              className="w-full bg-white dark:bg-zinc-900 border border-emerald-500 text-slate-900 dark:text-white text-xs px-1.5 py-0.5 rounded outline-none font-mono"
-              onBlur={() => handleRenameSubmit(file.id)}
-            />
-          </form>
-        );
-      }
-
-      return (
-        <div
-          key={`${file.cloudProvider}:${node.path}`}
-          draggable={!isReadOnly && canMoveFiles && !isConfirmingDelete}
-          onDragStart={e => {
-            if (isReadOnly || !canMoveFiles) return;
-            e.stopPropagation();
-            setDraggingItem({
-              itemType: 'file',
-              id: file.cloudFileId,
-              path: file.path,
-              name: file.name,
-              parentPath: getParentPath(file.path),
-              provider: file.cloudProvider,
-            });
-            e.dataTransfer.effectAllowed = 'move';
-            e.dataTransfer.setData('text/plain', file.path);
-          }}
-          onDragEnd={clearDragState}
-          onClick={() => {
-            const parentPath = (file.parentRelativePath ?? getParentPath(file.path)).replace(
-              /^\/+|\/+$/g,
-              ''
-            );
-            const parentDir = parentPath
-              ? files.find(
-                  d =>
-                    d.isDirectory &&
-                    d.path === parentPath &&
-                    (!file.cloudProvider || d.cloudProvider === file.cloudProvider)
-                )
-              : undefined;
-            onSelectFolder?.({
-              provider: file.cloudProvider,
-              path: parentPath,
-              folderId: parentDir?.folderId ?? file.parentId,
-            });
-            onSelectFile(file.id);
-          }}
-          style={{ paddingLeft: `${depth * 14 + 16}px` }}
-          className={`flex items-center justify-between py-1 pr-2 cursor-pointer text-xs group transition-colors ${
-            isFileActive
-              ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300 font-medium border-l-2 border-emerald-600 dark:border-emerald-400'
-              : 'text-slate-600 dark:text-zinc-400 hover:bg-slate-200/70 dark:hover:bg-zinc-800/50 hover:text-slate-900 dark:hover:text-zinc-200'
-          }`}
-          title={`${file.path} (${file.cloudProvider})${isUnloaded ? ' — Click to fetch via H2_READ_FILE_REQ' : ''}`}
-        >
-          <div className="flex items-center gap-1.5 truncate">
-            {getFileIcon(file.name)}
-            <span className={`truncate font-mono text-[11.5px] ${isUnloaded ? 'opacity-80' : ''}`}>
-              {node.name}
-            </span>
-          </div>
-
-          <div className="flex items-center gap-1 shrink-0">
-            {isDirty && (
-              <span className="w-2 h-2 rounded-full bg-red-500 dark:bg-red-400" title="Unsaved changes" />
-            )}
-
-            {!isReadOnly && (
-              <>
-                {isConfirmingDelete ? (
-                  <div
-                    className="flex items-center gap-1"
-                    onClick={e => e.stopPropagation()}
-                  >
-                    <button
-                      onClick={() => {
-                        setConfirmDeleteKey(null);
-                        onDeleteFile(file.id);
-                      }}
-                      className="px-1.5 py-0.5 rounded bg-red-600 hover:bg-red-500 text-white text-[10px] font-semibold"
-                    >
-                      Delete
-                    </button>
-                    <button
-                      onClick={() => setConfirmDeleteKey(null)}
-                      className="px-1 py-0.5 rounded bg-slate-200 dark:bg-zinc-700 text-slate-800 dark:text-zinc-200 text-[10px]"
-                    >
-                      Cancel
-                    </button>
-                  </div>
-                ) : (
-                  <div className="opacity-0 group-hover:opacity-100 flex items-center gap-1 transition-opacity">
-                    <button
-                      onClick={e => {
-                        e.stopPropagation();
-                        setRenamingId(file.id);
-                        setRenameInput(file.path);
-                      }}
-                      className="p-1 hover:text-slate-950 dark:hover:text-white rounded hover:bg-slate-200 dark:hover:bg-zinc-700/60"
-                      title="Rename file"
-                    >
-                      <Edit2 className="w-3 h-3" />
-                    </button>
-                    {canDeleteFiles && (
-                      <button
-                        onClick={e => {
-                          e.stopPropagation();
-                          setConfirmDeleteKey(deleteKey);
-                        }}
-                        className="p-1 hover:text-red-600 dark:hover:text-red-400 rounded hover:bg-slate-200 dark:hover:bg-zinc-700/60"
-                        title="Delete file"
-                      >
-                        <Trash2 className="w-3 h-3" />
-                      </button>
-                    )}
-                  </div>
-                )}
-              </>
-            )}
-          </div>
-        </div>
-      );
-    });
   };
 
   return (
@@ -977,11 +401,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </div>
         )}
 
-        {/* Connected Multi-Drive Switcher (v1.3 Direct & Launched driveRoot switching) */}
+        {/* Connected Multi-Drive Switcher */}
         {isConnected && connectedDrives.length > 0 && onSelectDrive && (
           <div className="space-y-1.5 pt-1 border-t border-slate-200 dark:border-zinc-800/60">
             <div className="flex flex-wrap items-center gap-1">
               <button
+                type="button"
                 onClick={() => onSelectDrive('all')}
                 className={`px-1.5 py-0.5 rounded text-[10px] font-mono border transition ${
                   (selectedDrive || cloudProvider) === 'all'
@@ -997,6 +422,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 return (
                   <button
                     key={driveKey}
+                    type="button"
                     onClick={() => onSelectDrive(driveKey)}
                     className={`flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-mono border transition ${
                       isSelected
@@ -1010,7 +436,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     }
                   >
                     <span>{driveKey}</span>
-                    {!status.visible && <EyeOff className="w-2.5 h-2.5 text-blue-500 dark:text-blue-300" />}
+                    {!status.visible && (
+                      <EyeOff className="w-2.5 h-2.5 text-blue-500 dark:text-blue-300" />
+                    )}
                   </button>
                 );
               })}
@@ -1018,6 +446,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
             {launchedScope && driveRootActive && onReturnToLaunchedScope && (
               <button
+                type="button"
                 onClick={onReturnToLaunchedScope}
                 className="w-full px-2 py-0.5 rounded bg-blue-50 dark:bg-blue-950/60 hover:bg-blue-100 dark:hover:bg-blue-900/70 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-500/30 text-[10px] font-mono transition text-left truncate"
                 title={`Return to launched scope: ${launchedScope.rootName}`}
@@ -1028,14 +457,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </div>
         )}
 
-        {/* Toolbar */}
+        {/* Explorer Toolbar */}
         <div className="flex items-center justify-between pt-2 border-t border-slate-200 dark:border-zinc-800/60 text-slate-500 dark:text-zinc-400">
-          <span className="text-[10px] font-bold tracking-wider">
-            Files ({fileCount})
-          </span>
+          <span className="text-[10px] font-bold tracking-wider">Files ({fileCount})</span>
           <div className="flex items-center gap-1">
             {isConnected && onRefreshTree && (
               <button
+                type="button"
                 onClick={onRefreshTree}
                 className="p-1 hover:bg-slate-200 dark:hover:bg-zinc-800 hover:text-blue-600 dark:hover:text-blue-300 rounded text-slate-500 dark:text-zinc-400 transition"
                 title="Refresh workspace tree (H2_WORKSPACE_TREE_REQ)"
@@ -1045,9 +473,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
             )}
             {!isReadOnly && canCreateFiles && (
               <button
+                type="button"
                 onClick={() => {
                   setShowNewFileInput(true);
                   setShowNewFolderInput(false);
+                  setNewFolderContext(null);
                   setNewPathInput(selectedFolder?.path ? `${selectedFolder.path}/` : '');
                 }}
                 className="p-1 hover:bg-slate-200 dark:hover:bg-zinc-800 hover:text-slate-900 dark:hover:text-white rounded text-slate-500 dark:text-zinc-400 transition"
@@ -1058,6 +488,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             )}
             {!isReadOnly && canCreateFolders && (
               <button
+                type="button"
                 onClick={() => {
                   setShowNewFolderInput(true);
                   setShowNewFileInput(false);
@@ -1118,7 +549,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </div>
       </div>
 
-      {/* File Search Input */}
+      {/* File Filter Input with Escape & Clear button */}
       <div className="px-2.5 py-2 border-b border-slate-200 dark:border-zinc-800/60 bg-slate-50 dark:bg-[#171719]">
         <div className="relative flex items-center">
           <Search className="w-3.5 h-3.5 text-slate-400 dark:text-zinc-500 absolute left-2 pointer-events-none" />
@@ -1127,14 +558,34 @@ export const Sidebar: React.FC<SidebarProps> = ({
             placeholder="Filter files..."
             value={searchTerm}
             onChange={e => setSearchTerm(e.target.value)}
-            className="w-full bg-white dark:bg-zinc-900 border border-slate-300 dark:border-zinc-800 rounded pl-7 pr-2 py-1 text-xs text-slate-800 dark:text-zinc-200 placeholder-slate-400 dark:placeholder-zinc-500 outline-none focus:border-emerald-500 transition"
+            onKeyDown={e => {
+              if (e.key === 'Escape' && searchTerm) {
+                e.stopPropagation();
+                setSearchTerm('');
+              }
+            }}
+            className="w-full bg-white dark:bg-zinc-900 border border-slate-300 dark:border-zinc-800 rounded pl-7 pr-6 py-1 text-xs text-slate-800 dark:text-zinc-200 placeholder-slate-400 dark:placeholder-zinc-500 outline-none focus:border-emerald-500 transition"
           />
+          {searchTerm && (
+            <button
+              type="button"
+              onClick={() => setSearchTerm('')}
+              className="absolute right-1.5 p-0.5 rounded text-slate-400 hover:text-slate-700 dark:hover:text-zinc-200"
+              title="Clear filter (Esc)"
+              aria-label="Clear file filter"
+            >
+              <X className="w-3 h-3" />
+            </button>
+          )}
         </div>
       </div>
 
-      {/* Inline New File / Folder input */}
+      {/* Inline New File input */}
       {showNewFileInput && !isReadOnly && (
-        <form onSubmit={handleCreateFileSubmit} className="p-2 border-b border-slate-200 dark:border-zinc-800 bg-slate-100 dark:bg-zinc-900">
+        <form
+          onSubmit={handleCreateFileSubmit}
+          className="p-2 border-b border-slate-200 dark:border-zinc-800 bg-slate-100 dark:bg-zinc-900"
+        >
           <div className="text-[10px] text-emerald-700 dark:text-emerald-400 font-mono mb-1">
             Create new file (nested paths allowed):
           </div>
@@ -1144,19 +595,25 @@ export const Sidebar: React.FC<SidebarProps> = ({
               placeholder="e.g. src/utils/new.ts"
               value={newPathInput}
               onChange={e => setNewPathInput(e.target.value)}
+              onKeyDown={e => {
+                if (e.key === 'Escape') {
+                  e.stopPropagation();
+                  closeInlineCreateForms();
+                }
+              }}
               autoFocus
               className="flex-1 bg-white dark:bg-zinc-950 border border-emerald-500/60 rounded px-2 py-1 text-xs text-slate-900 dark:text-white outline-none font-mono"
             />
             <button
               type="submit"
-              className="px-2 py-1 bg-emerald-600 text-white text-xs font-semibold rounded"
+              className="px-2 py-1 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold rounded transition"
             >
               Add
             </button>
             <button
               type="button"
-              onClick={() => setShowNewFileInput(false)}
-              className="px-2 py-1 bg-slate-200 dark:bg-zinc-800 text-slate-700 dark:text-zinc-400 text-xs rounded"
+              onClick={closeInlineCreateForms}
+              className="px-2 py-1 bg-slate-200 dark:bg-zinc-800 text-slate-700 dark:text-zinc-400 text-xs rounded transition"
             >
               Cancel
             </button>
@@ -1164,31 +621,40 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </form>
       )}
 
+      {/* Inline New Folder input */}
       {showNewFolderInput && !isReadOnly && (
-        <form onSubmit={handleCreateFolderSubmit} className="p-2 border-b border-slate-200 dark:border-zinc-800 bg-slate-100 dark:bg-zinc-900">
-          <div className="text-[10px] text-blue-700 dark:text-blue-400 font-mono mb-1">Create new directory:</div>
+        <form
+          onSubmit={handleCreateFolderSubmit}
+          className="p-2 border-b border-slate-200 dark:border-zinc-800 bg-slate-100 dark:bg-zinc-900"
+        >
+          <div className="text-[10px] text-blue-700 dark:text-blue-400 font-mono mb-1">
+            Create new directory:
+          </div>
           <div className="flex items-center gap-1">
             <input
               type="text"
               placeholder="e.g. assets/icons"
               value={newPathInput}
               onChange={e => setNewPathInput(e.target.value)}
+              onKeyDown={e => {
+                if (e.key === 'Escape') {
+                  e.stopPropagation();
+                  closeInlineCreateForms();
+                }
+              }}
               autoFocus
               className="flex-1 bg-white dark:bg-zinc-950 border border-blue-500/60 rounded px-2 py-1 text-xs text-slate-900 dark:text-white outline-none font-mono"
             />
             <button
               type="submit"
-              className="px-2 py-1 bg-blue-600 text-white text-xs font-semibold rounded"
+              className="px-2 py-1 bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold rounded transition"
             >
               Add
             </button>
             <button
               type="button"
-              onClick={() => {
-                setNewFolderContext(null);
-                setShowNewFolderInput(false);
-              }}
-              className="px-2 py-1 bg-slate-200 dark:bg-zinc-800 text-slate-700 dark:text-zinc-400 text-xs rounded"
+              onClick={closeInlineCreateForms}
+              className="px-2 py-1 bg-slate-200 dark:bg-zinc-800 text-slate-700 dark:text-zinc-400 text-xs rounded transition"
             >
               Cancel
             </button>
@@ -1198,62 +664,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
       {/* Inline Move / Rename Collision Resolution Prompt */}
       {moveConflict && (
-        <form
-          onSubmit={e => {
-            e.preventDefault();
-            const cleaned = conflictRenameInput.trim().replace(/^\/+|\/+$/g, '');
-            if (cleaned) {
-              onResolveMoveConflictRename(cleaned);
-            }
-          }}
-          className="p-2.5 border-b border-red-200 dark:border-red-500/40 bg-red-50/90 dark:bg-red-950/35 space-y-2 text-xs"
-        >
-          <div className="flex items-start gap-1.5 text-red-800 dark:text-red-200">
-            <AlertTriangle className="w-3.5 h-3.5 text-red-600 dark:text-red-400 shrink-0 mt-0.5" />
-            <div className="min-w-0">
-              <div className="font-semibold text-[11px]">Destination already exists</div>
-              <div className="text-[10.5px] text-red-700 dark:text-red-300/90 break-all">
-                {moveConflict.errorMessage}
-              </div>
-            </div>
-          </div>
-
-          <div>
-            <label className="block text-[10px] font-mono text-slate-600 dark:text-zinc-400 mb-1">
-              Rename destination or overwrite existing:
-            </label>
-            <input
-              type="text"
-              value={conflictRenameInput}
-              onChange={e => setConflictRenameInput(e.target.value)}
-              className="w-full bg-white dark:bg-zinc-950 border border-blue-400 dark:border-blue-500/60 rounded px-2 py-1 text-[11px] font-mono text-slate-900 dark:text-white outline-none"
-              autoFocus
-            />
-          </div>
-
-          <div className="flex flex-wrap items-center gap-1.5">
-            <button
-              type="submit"
-              className="px-2 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[10.5px] font-semibold transition"
-            >
-              Move as Renamed
-            </button>
-            <button
-              type="button"
-              onClick={onResolveMoveConflictOverwrite}
-              className="px-2 py-1 rounded bg-red-600 hover:bg-red-500 text-white text-[10.5px] font-semibold transition"
-            >
-              Overwrite
-            </button>
-            <button
-              type="button"
-              onClick={onDismissMoveConflict}
-              className="px-2 py-1 rounded bg-white dark:bg-zinc-800 border border-slate-300 dark:border-zinc-700 text-slate-700 dark:text-zinc-300 text-[10.5px] transition"
-            >
-              Cancel
-            </button>
-          </div>
-        </form>
+        <SidebarMoveConflictBanner
+          conflict={moveConflict}
+          onResolveRename={onResolveMoveConflictRename}
+          onResolveOverwrite={onResolveMoveConflictOverwrite}
+          onDismiss={onDismissMoveConflict}
+        />
       )}
 
       {/* Root Drop Indicator when dragging a nested item */}
@@ -1305,8 +721,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
               selectedDrive && selectedDrive !== 'all'
                 ? selectedDrive
                 : cloudProvider !== 'all' && cloudProvider !== 'Standalone'
-                  ? cloudProvider
-                  : '';
+                ? cloudProvider
+                : '';
             if (activeProv) {
               onSelectFolder?.({ provider: activeProv, path: '', folderId: undefined });
             }
@@ -1344,7 +760,79 @@ export const Sidebar: React.FC<SidebarProps> = ({
             {searchTerm ? 'No files match search filter.' : 'Workspace is empty.'}
           </div>
         ) : (
-          renderTree(fileTree)
+          fileTree.map(node => (
+            <SidebarTreeNode
+              key={
+                node.isDirectory
+                  ? `dir-${node.path}`
+                  : `${node.file?.cloudProvider || cloudProvider}:${node.path}`
+              }
+              node={node}
+              depth={0}
+              allFiles={files}
+              activeFileId={activeFileId}
+              selectedFolder={selectedFolder}
+              selectedDrive={selectedDrive}
+              cloudProvider={cloudProvider}
+              searchTerm={searchTerm}
+              isReadOnly={isReadOnly}
+              canCreateFiles={canCreateFiles}
+              canCreateFolders={canCreateFolders}
+              canDeleteFiles={canDeleteFiles}
+              canDeleteFolders={canDeleteFolders}
+              canMoveFiles={canMoveFiles}
+              canMoveFolders={canMoveFolders}
+              renamingId={renamingId}
+              renamingFolder={renamingFolder}
+              renameInput={renameInput}
+              confirmDeleteKey={confirmDeleteKey}
+              draggingItem={draggingItem}
+              dropTargetPath={dropTargetPath}
+              dropInvalidReason={dropInvalidReason}
+              folderRowRefs={folderRowRefs}
+              isFolderCurrentlyExpanded={isFolderCurrentlyExpanded}
+              onToggleFolder={handleToggleFolder}
+              onSelectFile={onSelectFile}
+              onSelectFolder={onSelectFolder}
+              onStartNewFileInFolder={folderPath => {
+                setShowNewFileInput(true);
+                setShowNewFolderInput(false);
+                setNewFolderContext(null);
+                setNewPathInput(`${folderPath}/`);
+              }}
+              onStartNewSubfolder={(folderPath, folderId, provider) => {
+                setShowNewFolderInput(true);
+                setShowNewFileInput(false);
+                setNewFolderContext({ parentFolderId: folderId, parentProvider: provider });
+                setNewPathInput(`${folderPath}/`);
+              }}
+              onStartRenameFile={(fileId, currentPath) => {
+                setRenamingFolder(null);
+                setRenamingId(fileId);
+                setRenameInput(currentPath);
+              }}
+              onStartRenameFolder={(state, currentPath) => {
+                setRenamingId(null);
+                setRenamingFolder(state);
+                setRenameInput(currentPath);
+              }}
+              onRenameInputChange={setRenameInput}
+              onCancelRename={cancelInlineRename}
+              onCommitRenameFile={handleCommitRenameFile}
+              onCommitRenameFolder={handleCommitRenameFolder}
+              onSetConfirmDeleteKey={setConfirmDeleteKey}
+              onDeleteFile={onDeleteFile}
+              onDeleteFolder={onDeleteFolder}
+              onSetDraggingItem={setDraggingItem}
+              onSetDropTarget={(path, reason) => {
+                setDropTargetPath(path);
+                setDropInvalidReason(reason);
+              }}
+              onClearDragState={clearDragState}
+              onMoveItem={onMoveItem}
+              onCrossDriveDropBlocked={onCrossDriveDropBlocked}
+            />
+          ))
         )}
       </div>
 

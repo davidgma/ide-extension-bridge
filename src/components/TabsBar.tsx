@@ -1,52 +1,31 @@
 /**
- * Open Editor Tabs Bar.
- * Displays open cloud files, untitled scratchpads, and singleton utility tabs (Bridge Status,
- * Debugger, Preferences). Always shows provider/path in hover tooltips and renders a compact
- * drive badge next to filenames when multiple open tabs share the same filename.
+ * Open Editor Tabs Bar for Monarch IDE.
+ *
+ * Displays open cloud files, untitled scratchpads, and singleton utility tabs with:
+ * - Shared `<FileTypeIcon>` and O(1) file metadata lookup
+ * - Automatic scroll-into-view when switching active tabs
+ * - Middle-click to close tabs
+ * - Compact right-click context menu (Close, Close Others, Close All, Copy Path)
+ * - Accessible `tablist` / `tab` ARIA attributes and drive disambiguation badges
  *
  * Official Documentation:
  * - React: https://react.dev/reference/react
+ * - WAI-ARIA Tabs Pattern: https://www.w3.org/WAI/ARIA/apg/patterns/tabs/
  * - Lucide React Icons: https://lucide.dev/guide/packages/lucide-react
  */
 
-import React, { useMemo } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { OpenTab, CloudFile } from '../types/ide';
-import { 
-  X, 
-  FileCode, 
-  FileText, 
-  FileJson, 
-  Code2, 
-  Terminal, 
-  Database, 
-  Image as ImageIcon,
-  Film,
-  Music,
-  FileArchive,
-  Columns,
-  Eye,
-  Code,
-  Radio,
-  Bug,
-  SlidersHorizontal,
-  Keyboard,
-  Sliders,
-} from 'lucide-react';
-import {
-  getFileExtension,
-  isMarkdownFile,
-  isImageFile,
-  isVideoFile,
-  isAudioFile,
-  isPdfFile,
-  isKnownBinaryExtension,
-} from '../utils/fileSystem';
+import { X, Columns, Eye, Code, Copy, XCircle } from 'lucide-react';
+import { fileSystemService } from '../services/FileSystemService';
+import { FileTypeIcon } from './FileTypeIcon';
 
 interface TabsBarProps {
   openTabs: OpenTab[];
   activeTabId: string | null;
   files: CloudFile[];
   closeTabShortcut?: string;
+  quickOpenShortcut?: string;
   onSelectTab: (fileId: string) => void;
   onCloseTab: (fileId: string, e?: React.MouseEvent) => void;
   onCloseAllTabs: () => void;
@@ -54,26 +33,53 @@ interface TabsBarProps {
   onSetPreviewMode: (fileId: string, mode: 'code' | 'split' | 'preview') => void;
 }
 
+interface TabContextMenuState {
+  fileId: string;
+  x: number;
+  y: number;
+  copyPath: string | null;
+}
+
 export const TabsBar: React.FC<TabsBarProps> = ({
   openTabs,
   activeTabId,
   files,
   closeTabShortcut = 'Alt+T C',
+  quickOpenShortcut = 'Ctrl+P',
   onSelectTab,
   onCloseTab,
   onCloseAllTabs,
   onCloseOtherTabs,
   onSetPreviewMode,
 }) => {
-  const activeTab = openTabs.find(t => t.fileId === activeTabId);
+  const tabRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const contextMenuRef = useRef<HTMLDivElement>(null);
+  const [contextMenu, setContextMenu] = useState<TabContextMenuState | null>(null);
+
+  // Build O(1) lookup map from fileId -> CloudFile
+  const filesById = useMemo(() => {
+    const map = new Map<string, CloudFile>();
+    for (const file of files) {
+      map.set(file.id, file);
+    }
+    return map;
+  }, [files]);
+
+  const activeTab = useMemo(
+    () => openTabs.find(t => t.fileId === activeTabId),
+    [openTabs, activeTabId]
+  );
+
   const activeFile =
     activeTab?.kind && activeTab.kind !== 'file'
       ? undefined
-      : files.find(f => f.id === activeTabId);
-  const isMd = activeFile && isMarkdownFile(activeFile.name);
+      : activeTabId
+      ? filesById.get(activeTabId)
+      : undefined;
 
-  // Count how many open file tabs share each filename (case-insensitive) so we only
-  // display a compact drive badge when disambiguating duplicate tab names.
+  const isMd = Boolean(activeFile && fileSystemService.isMarkdownFile(activeFile.name));
+
+  // Count how many open file tabs share each filename (case-insensitive) for drive disambiguation
   const filenameCounts = useMemo(() => {
     const counts = new Map<string, number>();
     for (const tab of openTabs) {
@@ -84,57 +90,73 @@ export const TabsBar: React.FC<TabsBarProps> = ({
     return counts;
   }, [openTabs]);
 
-  const getTabIcon = (tab: OpenTab) => {
-    if (tab.kind === 'bridge-status') {
-      return <Radio className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />;
+  // Keep the active tab visible when tabs are switched via Quick Open, Sidebar, or Go -> Next/Prev
+  useEffect(() => {
+    if (!activeTabId) return;
+    const el = tabRefs.current[activeTabId];
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'nearest' });
     }
-    if (tab.kind === 'bridge-debugger') {
-      return <Bug className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0" />;
-    }
-    if (tab.kind === 'preferences') {
-      return <SlidersHorizontal className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0" />;
-    }
-    if (tab.kind === 'system-shortcuts') {
-      return <Keyboard className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0" />;
-    }
-    if (tab.kind === 'custom-shortcuts') {
-      return <Sliders className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />;
-    }
+  }, [activeTabId]);
 
-    const ext = getFileExtension(tab.title);
-    if (isPdfFile(tab.title)) return <FileText className="w-3.5 h-3.5 text-red-600 dark:text-red-400 shrink-0" />;
-    if (isAudioFile(tab.title)) return <Music className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0" />;
-    if (isImageFile(tab.title)) return <ImageIcon className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />;
-    if (isVideoFile(tab.title)) return <Film className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0" />;
-    if (isKnownBinaryExtension(tab.title)) return <FileArchive className="w-3.5 h-3.5 text-slate-600 dark:text-zinc-300 shrink-0" />;
-    if (['ts', 'tsx'].includes(ext)) return <Code2 className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />;
-    if (['js', 'jsx'].includes(ext)) return <FileCode className="w-3.5 h-3.5 text-red-600 dark:text-red-400" />;
-    if (['json'].includes(ext)) return <FileJson className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />;
-    if (['css', 'scss'].includes(ext)) return <FileCode className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400" />;
-    if (['md', 'markdown'].includes(ext)) return <FileText className="w-3.5 h-3.5 text-teal-600 dark:text-teal-400" />;
-    if (['sql'].includes(ext)) return <Database className="w-3.5 h-3.5 text-blue-600 dark:text-blue-300" />;
-    if (['py'].includes(ext)) return <FileCode className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />;
-    if (['sh', 'bash'].includes(ext)) return <Terminal className="w-3.5 h-3.5 text-green-600 dark:text-green-400" />;
-    return <FileCode className="w-3.5 h-3.5 text-slate-500 dark:text-zinc-400" />;
+  // Dismiss tab context menu on outside click, Escape, or window resize
+  useEffect(() => {
+    if (!contextMenu) return;
+
+    const handleOutsideClick = (e: MouseEvent) => {
+      if (contextMenuRef.current && !contextMenuRef.current.contains(e.target as Node)) {
+        setContextMenu(null);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setContextMenu(null);
+      }
+    };
+    const handleDismiss = () => setContextMenu(null);
+
+    window.addEventListener('mousedown', handleOutsideClick);
+    window.addEventListener('keydown', handleKeyDown, true);
+    window.addEventListener('resize', handleDismiss);
+    return () => {
+      window.removeEventListener('mousedown', handleOutsideClick);
+      window.removeEventListener('keydown', handleKeyDown, true);
+      window.removeEventListener('resize', handleDismiss);
+    };
+  }, [contextMenu]);
+
+  const handleCopyTabPath = async (pathToCopy: string) => {
+    setContextMenu(null);
+    try {
+      await navigator.clipboard.writeText(pathToCopy);
+    } catch {
+      // Clipboard write unavailable in restricted context
+    }
   };
 
   if (openTabs.length === 0) {
     return (
       <div className="h-9 bg-slate-100 dark:bg-[#1e1e20] border-b border-slate-200 dark:border-zinc-800 flex items-center px-4 text-xs text-slate-500 dark:text-zinc-500 italic shrink-0">
-        No tabs open. Click a file in the sidebar or press Ctrl+P to open.
+        No tabs open. Click a file in the sidebar or press {quickOpenShortcut} to open.
       </div>
     );
   }
 
   return (
     <div className="h-9 bg-slate-100 dark:bg-[#1b1b1e] border-b border-slate-200 dark:border-zinc-800/90 flex items-center justify-between select-auto overflow-hidden shrink-0">
-      {/* Scrollable Tabs */}
-      <div className="flex items-center h-full overflow-x-auto no-scrollbar flex-1">
+      {/* Scrollable Tabs Strip */}
+      <div
+        role="tablist"
+        aria-label="Open editor tabs"
+        className="flex items-center h-full overflow-x-auto no-scrollbar flex-1"
+      >
         {openTabs.map(tab => {
           const isVirtual = Boolean(tab.kind && tab.kind !== 'file');
-          const file = isVirtual ? undefined : files.find(f => f.id === tab.fileId);
+          const file = isVirtual ? undefined : filesById.get(tab.fileId);
           const isActive = tab.fileId === activeTabId;
-          const isDirty = file?.isDirty;
+          const isDirty = Boolean(file?.isDirty);
           const hasCloudProvider = Boolean(
             file?.cloudProvider &&
               file.cloudProvider !== 'Standalone' &&
@@ -149,10 +171,42 @@ export const TabsBar: React.FC<TabsBarProps> = ({
           return (
             <div
               key={tab.fileId}
+              ref={el => {
+                if (el) {
+                  tabRefs.current[tab.fileId] = el;
+                } else {
+                  delete tabRefs.current[tab.fileId];
+                }
+              }}
+              role="tab"
+              aria-selected={isActive}
               onClick={() => onSelectTab(tab.fileId)}
+              onMouseDown={e => {
+                // Prevent browser auto-scroll cursor on middle-click
+                if (e.button === 1) {
+                  e.preventDefault();
+                }
+              }}
+              onAuxClick={e => {
+                if (e.button === 1) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  onCloseTab(tab.fileId, e);
+                }
+              }}
               onContextMenu={e => {
                 e.preventDefault();
-                onCloseOtherTabs(tab.fileId);
+                // Clamp popup inside viewport bounds
+                const menuWidth = 176;
+                const menuHeight = 140;
+                const x = Math.min(e.clientX, Math.max(8, window.innerWidth - menuWidth - 8));
+                const y = Math.min(e.clientY, Math.max(8, window.innerHeight - menuHeight - 8));
+                setContextMenu({
+                  fileId: tab.fileId,
+                  x,
+                  y,
+                  copyPath: isVirtual ? null : fullTooltipPath || tab.title,
+                });
               }}
               title={
                 isVirtual
@@ -173,7 +227,12 @@ export const TabsBar: React.FC<TabsBarProps> = ({
               )}
 
               {/* Icon */}
-              {getTabIcon(tab)}
+              <FileTypeIcon
+                filename={tab.title}
+                mimeType={file?.mimeType}
+                tabKind={tab.kind}
+                defaultKind="file-code"
+              />
 
               {/* Title + optional drive disambiguation badge when duplicate filenames are open */}
               <span
@@ -200,7 +259,12 @@ export const TabsBar: React.FC<TabsBarProps> = ({
                 ) : null}
 
                 <button
-                  onClick={e => onCloseTab(tab.fileId, e)}
+                  type="button"
+                  onClick={e => {
+                    e.stopPropagation();
+                    onCloseTab(tab.fileId, e);
+                  }}
+                  aria-label={`Close ${tab.title}`}
                   className={`p-0.5 rounded hover:bg-slate-200 dark:hover:bg-zinc-700/80 hover:text-slate-900 dark:hover:text-white text-slate-400 dark:text-zinc-400 transition ${
                     isDirty ? 'hidden group-hover:block' : 'opacity-60 group-hover:opacity-100'
                   }`}
@@ -219,6 +283,7 @@ export const TabsBar: React.FC<TabsBarProps> = ({
         {isMd && activeTab && (
           <div className="flex items-center bg-white dark:bg-zinc-900/90 rounded border border-slate-200 dark:border-zinc-700 p-0.5 mr-2">
             <button
+              type="button"
               onClick={() => onSetPreviewMode(activeTab.fileId, 'code')}
               className={`p-1 rounded text-[11px] flex items-center gap-1 transition ${
                 activeTab.previewMode === 'code'
@@ -226,10 +291,12 @@ export const TabsBar: React.FC<TabsBarProps> = ({
                   : 'text-slate-500 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-white'
               }`}
               title="Code Editor Only"
+              aria-label="Code Editor Only"
             >
               <Code className="w-3 h-3" />
             </button>
             <button
+              type="button"
               onClick={() => onSetPreviewMode(activeTab.fileId, 'split')}
               className={`p-1 rounded text-[11px] flex items-center gap-1 transition ${
                 activeTab.previewMode === 'split'
@@ -237,10 +304,12 @@ export const TabsBar: React.FC<TabsBarProps> = ({
                   : 'text-slate-500 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-white'
               }`}
               title="Split Code & Preview"
+              aria-label="Split Code and Preview"
             >
               <Columns className="w-3 h-3" />
             </button>
             <button
+              type="button"
               onClick={() => onSetPreviewMode(activeTab.fileId, 'preview')}
               className={`p-1 rounded text-[11px] flex items-center gap-1 transition ${
                 activeTab.previewMode === 'preview'
@@ -248,6 +317,7 @@ export const TabsBar: React.FC<TabsBarProps> = ({
                   : 'text-slate-500 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-white'
               }`}
               title="Rendered Markdown Preview"
+              aria-label="Rendered Markdown Preview"
             >
               <Eye className="w-3 h-3" />
             </button>
@@ -255,6 +325,7 @@ export const TabsBar: React.FC<TabsBarProps> = ({
         )}
 
         <button
+          type="button"
           onClick={onCloseAllTabs}
           className="text-[11px] text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-200 px-2 py-1 rounded hover:bg-slate-200 dark:hover:bg-zinc-800 transition"
           title="Close All Tabs"
@@ -262,6 +333,77 @@ export const TabsBar: React.FC<TabsBarProps> = ({
           Close All
         </button>
       </div>
+
+      {/* Right-click Tab Context Menu */}
+      {contextMenu && (
+        <div
+          ref={contextMenuRef}
+          role="menu"
+          aria-label="Tab actions"
+          style={{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }}
+          className="fixed z-50 w-44 rounded-md border border-slate-200 dark:border-zinc-700 bg-white dark:bg-[#1f1f23] shadow-xl py-1 text-xs text-slate-700 dark:text-zinc-200"
+        >
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              const targetId = contextMenu.fileId;
+              setContextMenu(null);
+              onCloseTab(targetId);
+            }}
+            className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-red-50 dark:hover:bg-red-950/50 hover:text-red-700 dark:hover:text-red-300 transition"
+          >
+            <X className="w-3.5 h-3.5 text-red-600 dark:text-red-400 shrink-0" />
+            <span>Close</span>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            disabled={openTabs.length <= 1}
+            onClick={() => {
+              const targetId = contextMenu.fileId;
+              setContextMenu(null);
+              onCloseOtherTabs(targetId);
+            }}
+            className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-blue-50 dark:hover:bg-blue-950/60 hover:text-blue-700 dark:hover:text-blue-300 transition disabled:opacity-40 disabled:pointer-events-none"
+          >
+            <XCircle className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0" />
+            <span>Close Others</span>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              setContextMenu(null);
+              onCloseAllTabs();
+            }}
+            className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-red-50 dark:hover:bg-red-950/50 hover:text-red-700 dark:hover:text-red-300 transition"
+          >
+            <XCircle className="w-3.5 h-3.5 text-red-600 dark:text-red-400 shrink-0" />
+            <span>Close All</span>
+          </button>
+
+          {contextMenu.copyPath && (
+            <>
+              <div
+                role="separator"
+                className="my-1 border-t border-slate-200 dark:border-zinc-700/80"
+              />
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => void handleCopyTabPath(contextMenu.copyPath!)}
+                className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-emerald-50 dark:hover:bg-emerald-950/50 hover:text-emerald-700 dark:hover:text-emerald-300 transition"
+              >
+                <Copy className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                <span>Copy Path</span>
+              </button>
+            </>
+          )}
+        </div>
+      )}
     </div>
   );
 };
