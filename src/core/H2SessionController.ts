@@ -45,6 +45,7 @@ import {
   H2MoveFolderRes,
   H2ObserveFileRes,
   H2ObserveFolderRes,
+  H2OpenTargetEvent,
   H2SaveFileRes,
   H2StatFileRes,
   H2UnobserveRes,
@@ -114,6 +115,7 @@ export interface H2SessionCallbacks {
   onFileSaveConflict?: (info: H2SaveConflictInfo) => void;
   onFileChangedEvent?: (event: H2FileChangedEvent, meta: { isSelfOrigin: boolean }) => void;
   onFolderChangedEvent?: (event: H2FolderChangedEvent, meta: { isSelfOrigin: boolean }) => void;
+  onOpenTargetEvent?: (event: H2OpenTargetEvent) => void;
   onItemDeleted?: (
     itemType: 'file' | 'folder',
     relativePath: string,
@@ -310,7 +312,7 @@ export class H2SessionController {
     }
 
     const handleReadyEvent = (event: MessageEvent) => {
-      if (event.source !== window) return;
+      if (event.source !== window || event.origin !== window.location.origin) return;
       if (isDocumentPrerendering()) return;
       const d = event.data as Record<string, unknown> | null;
       if (
@@ -693,6 +695,11 @@ export class H2SessionController {
       this.getCallbacks().onFolderChangedEvent?.(evt, { isSelfOrigin });
     });
 
+    client.onOpenTarget(evt => {
+      if (this.client !== client) return;
+      this.getCallbacks().onOpenTargetEvent?.(evt);
+    });
+
     this.client = client;
 
     try {
@@ -927,6 +934,59 @@ export class H2SessionController {
         folder.path,
         getErrorMessage(err, 'Failed to expand folder'),
         folder.cloudProvider
+      );
+    }
+  };
+
+  /**
+   * Type 2b/2c: Lists a specific drive-root-relative folder pushed via H2_OPEN_TARGET_EVENT
+   * without altering cold-start launchedScope behaviour.
+   */
+  public openFolderTarget = async ({
+    provider,
+    driveRoot = true,
+    basePath,
+    baseFolderId,
+    maxDepth = 1,
+  }: {
+    provider: CloudProvider;
+    driveRoot?: boolean;
+    basePath: string;
+    baseFolderId?: string;
+    maxDepth?: number;
+  }): Promise<void> => {
+    const client = this.client;
+    if (!client) return;
+
+    const cleanBase = this.fs.normalizeRelativePath(basePath || '');
+    try {
+      const res = await client.listFolder({
+        provider,
+        driveRoot,
+        basePath: cleanBase,
+        baseFolderId: baseFolderId || undefined,
+        maxDepth,
+      });
+      if (this.client !== client) return;
+      this.applyTreeResult(
+        {
+          ...res,
+          basePath: res.basePath ?? cleanBase,
+          provider: res.provider || provider,
+          driveRoot,
+        },
+        {
+          isIncremental: true,
+          driveRoot,
+          fallbackProvider: provider,
+        }
+      );
+    } catch (err) {
+      if (this.client !== client) return;
+      this.getCallbacks().onFolderChildrenLoadError?.(
+        cleanBase,
+        getErrorMessage(err, 'Failed to open pushed folder'),
+        provider
       );
     }
   };

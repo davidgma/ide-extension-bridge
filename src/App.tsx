@@ -41,6 +41,7 @@ import {
   H2MoveFolderRes,
   H2FileChangedEvent,
   H2FolderChangedEvent,
+  H2OpenTargetEvent,
   H2StatFileRes,
 } from './services/H2BridgeClient';
 import { ShortcutCommandId } from './data/shortcutCommands';
@@ -164,6 +165,20 @@ export default function App() {
       }) => Promise<H2StatFileRes | null>)
     | null
   >(null);
+  const switchDriveRootRef = useRef<
+    ((provider: CloudProvider, maxDepth?: number) => Promise<void>) | null
+  >(null);
+  const openFolderTargetRef = useRef<
+    | ((params: {
+        provider: CloudProvider;
+        driveRoot?: boolean;
+        basePath: string;
+        baseFolderId?: string;
+        maxDepth?: number;
+      }) => Promise<void>)
+    | null
+  >(null);
+  const driveRootActiveRef = useRef<boolean>(false);
   const handleNewFileRef = useRef<(kind?: 'txt' | 'md') => void>(() => {});
   const pendingShortcutTargetRef = useRef<{ provider: CloudProvider; folderPath: string } | null>(
     null
@@ -308,6 +323,7 @@ export default function App() {
     requestWorkspaceTree,
     switchDriveRoot,
     expandFolder,
+    openFolderTarget,
     statCloudFile,
     readCloudFile,
     saveCloudFile,
@@ -739,6 +755,104 @@ export default function App() {
       }
     },
 
+    onOpenTargetEvent: (event: H2OpenTargetEvent) => {
+      if (event.itemType === 'file') {
+        const resolved = workspaceFileController.resolveOpenTargetFile(
+          filesRef.current,
+          event,
+          selectedDriveRef.current
+        );
+        if (!resolved) return;
+
+        const { nextFiles, targetFile, isNew } = resolved;
+        filesRef.current = nextFiles;
+        setFiles(nextFiles);
+
+        const wasAlreadyOpen = openTabsRef.current.some(t => t.fileId === targetFile.id);
+        if (!wasAlreadyOpen) {
+          commitOpenTabs(prev =>
+            prev.some(t => t.fileId === targetFile.id)
+              ? prev
+              : [
+                  ...prev,
+                  {
+                    fileId: targetFile.id,
+                    path: targetFile.path,
+                    title: targetFile.name,
+                    previewMode: 'split',
+                  },
+                ]
+          );
+        }
+
+        commitActiveTabId(targetFile.id);
+        setEditorFocusSignal({ fileId: targetFile.id, nonce: Date.now() + Math.random() });
+
+        if (isNew) {
+          void readCloudFileRef.current?.(targetFile);
+        } else if (targetFile.contentLoaded === false && !targetFile.isLoadingContent) {
+          commitFiles(prev =>
+            prev.map(f =>
+              f.id === targetFile.id ? { ...f, isLoadingContent: true, loadError: undefined } : f
+            )
+          );
+          void readCloudFileRef.current?.(targetFile);
+        }
+
+        notify(
+          wasAlreadyOpen
+            ? `Focused ${targetFile.name} (${targetFile.cloudProvider})`
+            : `Opened ${targetFile.name} (${targetFile.cloudProvider})`
+        );
+        return;
+      }
+
+      if (event.itemType === 'folder') {
+        const cleanPath = fileSystemService.normalizeRelativePath(event.relativePath || '');
+        updateSettings({ sidebarOpen: true });
+
+        const needsDriveRootSwitch =
+          (selectedDriveRef.current !== event.provider && selectedDriveRef.current !== 'all') ||
+          !driveRootActiveRef.current;
+
+        void (async () => {
+          if (needsDriveRootSwitch) {
+            setSelectedDrive(event.provider);
+            await switchDriveRootRef.current?.(event.provider, 1);
+          }
+
+          if (cleanPath) {
+            commitFiles(prev => workspaceFileController.prepareOpenTargetFolder(prev, event));
+          }
+
+          setSelectedFolder({
+            provider: event.provider,
+            path: cleanPath,
+            folderId: event.folderId || undefined,
+          });
+
+          if (cleanPath) {
+            setNavigateToFolderSignal({
+              provider: event.provider,
+              path: cleanPath,
+              expand: true,
+              nonce: Date.now() + Math.random(),
+            });
+          }
+
+          await openFolderTargetRef.current?.({
+            provider: event.provider,
+            driveRoot: event.driveRoot !== false,
+            basePath: cleanPath,
+            baseFolderId: event.folderId || undefined,
+            maxDepth: 1,
+          });
+
+          notify(`Opened folder ${cleanPath || '/'} (${event.provider})`);
+        })();
+      }
+    },
+
     onItemDeleted: (itemType, relativePath, res: H2DeleteFileRes | H2DeleteFolderRes) => {
       commitFiles(prev =>
         workspaceFileController.applyItemDeletion(
@@ -821,6 +935,18 @@ export default function App() {
   useEffect(() => {
     statCloudFileRef.current = statCloudFile;
   }, [statCloudFile]);
+
+  useEffect(() => {
+    switchDriveRootRef.current = switchDriveRoot;
+  }, [switchDriveRoot]);
+
+  useEffect(() => {
+    openFolderTargetRef.current = openFolderTarget;
+  }, [openFolderTarget]);
+
+  useEffect(() => {
+    driveRootActiveRef.current = Boolean(handshakeInfo?.driveRootActive);
+  }, [handshakeInfo?.driveRootActive]);
 
   // Dynamic favicon reflecting bridge connectivity
   useDynamicFavicon(extensionStatus === 'connected');

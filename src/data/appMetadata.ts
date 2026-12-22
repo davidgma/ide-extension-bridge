@@ -9,6 +9,6 @@
  */
 
 export const APP_NAME = 'Monarch IDE' as const;
-export const APP_VERSION = '1.63' as const;
+export const APP_VERSION = '1.64' as const;
 export const APP_TARGET_HOST = 'ide.freshfood.rocks' as const;
 export const APP_TARGET_URL = 'https://ide.freshfood.rocks' as const;

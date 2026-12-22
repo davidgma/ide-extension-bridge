@@ -73,6 +73,7 @@ export function useExtensionBridge(props: UseExtensionBridgeProps = {}) {
     requestWorkspaceTree: controller.requestWorkspaceTree,
     switchDriveRoot: controller.switchDriveRoot,
     expandFolder: controller.expandFolder,
+    openFolderTarget: controller.openFolderTarget,
     statCloudFile: controller.statCloudFile,
     readCloudFile: controller.readCloudFile,
     readBinaryCloudFile: controller.readBinaryCloudFile,

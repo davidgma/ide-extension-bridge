@@ -445,6 +445,27 @@ export interface H2FolderChangedEvent extends H2BaseEnvelope {
   error?: string | null;
 }
 
+/** Type 17: Unsolicited open-target push event from Clockie H2 File Manager (NO requestId) */
+export interface H2OpenTargetEvent extends H2BaseEnvelope {
+  type: 'H2_OPEN_TARGET_EVENT';
+  sessionId: string;
+  source?: string;
+  __h2FromExtension: true;
+  itemType: 'file' | 'folder';
+  provider: CloudProvider;
+  driveRoot: boolean;
+  relativePath: string;
+  fileId?: string;
+  folderId?: string;
+  parentFolderId?: string;
+  name?: string;
+  mimeType?: string;
+  sizeBytes?: number;
+  modifiedMs?: number;
+  openInNewTab?: boolean;
+  timestampMs?: number;
+}
+
 export interface H2DisconnectRes extends H2BaseEnvelope {
   type: 'H2_DISCONNECT_RES';
   sessionId: string;
@@ -547,6 +568,7 @@ export class H2BridgeClient {
   private readonly pending = new Map<string, PendingRequestEntry>();
   private readonly fileListeners = new Set<(event: H2FileChangedEvent) => void>();
   private readonly folderListeners = new Set<(event: H2FolderChangedEvent) => void>();
+  private readonly openTargetListeners = new Set<(event: H2OpenTargetEvent) => void>();
   private readonly hooks: H2BridgeLoggerHooks;
   private readonly onMessageBound: (event: MessageEvent) => void;
 
@@ -588,6 +610,14 @@ export class H2BridgeClient {
     };
   }
 
+  /** Subscribe to unsolicited H2_OPEN_TARGET_EVENT push notifications; returns unsubscribe function */
+  public onOpenTarget(handler: (event: H2OpenTargetEvent) => void): () => void {
+    this.openTargetListeners.add(handler);
+    return () => {
+      this.openTargetListeners.delete(handler);
+    };
+  }
+
   /** Safely reads the per-tab sessionStorage key without throwing in sandboxed iframes */
   private readStoredSessionId(): string | null {
     try {
@@ -617,7 +647,13 @@ export class H2BridgeClient {
 
   /** Central incoming window.postMessage dispatcher for H2_CLOUD_BRIDGE frames */
   private handleWindowMessage(event: MessageEvent): void {
-    if (this._destroyed || event.source !== window) return;
+    if (
+      this._destroyed ||
+      event.source !== window ||
+      event.origin !== window.location.origin
+    ) {
+      return;
+    }
     const d = event.data as Record<string, unknown> | null;
     if (!d || typeof d !== 'object') return;
     if (d.protocol !== H2_PROTOCOL || d.__h2FromExtension !== true) return;
@@ -652,6 +688,19 @@ export class H2BridgeClient {
       this.folderListeners.forEach(fn => {
         try {
           fn(d as unknown as H2FolderChangedEvent);
+        } catch {
+          // Isolate listener errors
+        }
+      });
+      return;
+    }
+
+    if (msgType === 'H2_OPEN_TARGET_EVENT') {
+      if (this._sessionId && msgSessionId && msgSessionId !== this._sessionId) return;
+      this.hooks.onIncoming?.('H2_OPEN_TARGET_EVENT', d);
+      this.openTargetListeners.forEach(fn => {
+        try {
+          fn(d as unknown as H2OpenTargetEvent);
         } catch {
           // Isolate listener errors
         }
@@ -1355,6 +1404,7 @@ export class H2BridgeClient {
     this._recoveryPromise = null;
     this.fileListeners.clear();
     this.folderListeners.clear();
+    this.openTargetListeners.clear();
     this.pending.forEach(entry => {
       entry.reject(new H2BridgeError('H2BridgeClient destroyed', 'DESTROYED'));
     });

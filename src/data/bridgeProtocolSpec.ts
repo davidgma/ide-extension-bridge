@@ -154,6 +154,12 @@ export const BRIDGE_PROTOCOL_MESSAGES: ReadonlyArray<BridgeProtocolMessageSpec> 
     direction: 'Bidirectional',
     description: 'Tears down active session and watchers cleanly and clears sessionStorage.',
   },
+  {
+    type: 'Type 17: H2_OPEN_TARGET_EVENT',
+    direction: 'Unsolicited Push',
+    description:
+      'Opens a file in a new or existing editor tab (or focuses a folder in Explorer) inside an already-open IDE session without reloading the page.',
+  },
 ];
 
 /** Concise grouped protocol highlights displayed in the Bridge Documentation modal */
@@ -200,6 +206,11 @@ export const BRIDGE_PROTOCOL_DOC_HIGHLIGHTS: ReadonlyArray<BridgeProtocolHighlig
     title: 'H2_OBSERVE_FILE / H2_OBSERVE_FOLDER / H2_UNOBSERVE',
     description:
       'Real-time live watches emitting unsolicited H2_FILE_CHANGED_EVENT and H2_FOLDER_CHANGED_EVENT push notifications with echo suppression.',
+  },
+  {
+    title: 'H2_OPEN_TARGET_EVENT',
+    description:
+      'Unsolicited push event from Clockie H2 File Manager that opens a cloud file in a new or focused editor tab (or expands a folder in Explorer) without reloading the IDE tab.',
   },
   {
     title: 'H2_DISCONNECT_REQ / H2_DISCONNECT_RES',

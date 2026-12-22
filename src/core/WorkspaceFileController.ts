@@ -20,6 +20,7 @@ import {
   H2CreateFolderRes,
   H2DeleteFileRes,
   H2DeleteFolderRes,
+  H2OpenTargetEvent,
   H2SaveFileRes,
 } from '../services/H2BridgeClient';
 import { FileSystemService, fileSystemService } from '../services/FileSystemService';
@@ -1216,6 +1217,152 @@ export class WorkspaceFileController {
       targetFile: newFile,
       isNew: true,
     };
+  }
+
+  /**
+   * Resolves or synthesizes a CloudFile entry for an unsolicited H2_OPEN_TARGET_EVENT (itemType: "file").
+   * Deduplicates by provider + non-empty fileId first (catching files already open under a narrower
+   * launchedScope), then falls back to provider + normalized drive-root-relative path.
+   */
+  public resolveOpenTargetFile(
+    prevFiles: readonly CloudFile[],
+    event: H2OpenTargetEvent,
+    selectedDrive?: CloudProvider
+  ): { nextFiles: CloudFile[]; targetFile: CloudFile; isNew: boolean } | null {
+    const cleanPath = this.fs.normalizeRelativePath(event.relativePath || '');
+    const cleanFileId =
+      typeof event.fileId === 'string' && event.fileId.trim() ? event.fileId.trim() : undefined;
+
+    if (!cleanPath && !cleanFileId) {
+      return null;
+    }
+
+    const existingById = cleanFileId
+      ? prevFiles.find(
+          f =>
+            !f.isDirectory &&
+            !f.isUntitled &&
+            f.cloudProvider === event.provider &&
+            f.cloudFileId === cleanFileId
+        )
+      : undefined;
+
+    const existing =
+      existingById ||
+      prevFiles.find(
+        f =>
+          !f.isDirectory &&
+          !f.isUntitled &&
+          f.cloudProvider === event.provider &&
+          f.path === cleanPath
+      );
+
+    if (existing) {
+      const needsMetadataEnrich =
+        (Boolean(cleanFileId) && !existing.cloudFileId) ||
+        (Boolean(event.parentFolderId) && !existing.parentId);
+
+      if (!needsMetadataEnrich) {
+        return { nextFiles: [...prevFiles], targetFile: existing, isNew: false };
+      }
+
+      const enriched: CloudFile = {
+        ...existing,
+        cloudFileId: existing.cloudFileId || cleanFileId,
+        parentId: existing.parentId || event.parentFolderId || undefined,
+      };
+      return {
+        nextFiles: prevFiles.map(f => (f.id === existing.id ? enriched : f)),
+        targetFile: enriched,
+        isNew: false,
+      };
+    }
+
+    const belongsToCurrentExplorer =
+      !selectedDrive || selectedDrive === 'all' || event.provider === selectedDrive;
+    const parentPath = this.fs.getParentPath(cleanPath);
+    const resolvedName = event.name?.trim() || this.fs.getBaseName(cleanPath) || cleanPath;
+    const resolvedMime = event.mimeType || this.fs.inferMimeType(resolvedName);
+    const isBin = this.fs.shouldRequestBase64({
+      name: resolvedName,
+      mimeType: resolvedMime,
+    });
+
+    const newFile: CloudFile = {
+      id: cleanFileId
+        ? `${event.provider}:${cleanFileId}`
+        : `h2-${event.provider}-${cleanPath}`,
+      cloudFileId: cleanFileId,
+      parentId: event.parentFolderId || undefined,
+      parentRelativePath: parentPath,
+      name: resolvedName,
+      path: cleanPath,
+      content: '',
+      contentLoaded: false,
+      isLoadingContent: true,
+      driveRoot: event.driveRoot !== false,
+      isDirectory: false,
+      hiddenFromExplorer: !belongsToCurrentExplorer,
+      cloudProvider: event.provider,
+      mimeType: resolvedMime,
+      size: event.sizeBytes,
+      modifiedMs: event.modifiedMs,
+      lastModified: event.modifiedMs
+        ? new Date(event.modifiedMs).toLocaleTimeString()
+        : undefined,
+      isBinary: isBin,
+      isDirty: false,
+    };
+
+    return {
+      nextFiles: [...prevFiles, newFile],
+      targetFile: newFile,
+      isNew: true,
+    };
+  }
+
+  /**
+   * Ensures ancestor directory nodes exist for an unsolicited H2_OPEN_TARGET_EVENT (itemType: "folder")
+   * and marks the target folder node as loading children with its latest folderId.
+   */
+  public prepareOpenTargetFolder(
+    prevFiles: readonly CloudFile[],
+    event: H2OpenTargetEvent
+  ): CloudFile[] {
+    const cleanPath = this.fs.normalizeRelativePath(event.relativePath || '');
+    if (!cleanPath) {
+      return [...prevFiles];
+    }
+
+    const useDriveRoot = event.driveRoot !== false;
+    const cleanFolderId =
+      typeof event.folderId === 'string' && event.folderId.trim()
+        ? event.folderId.trim()
+        : undefined;
+    const withAncestors = this.ensureFolderNodes(
+      prevFiles,
+      cleanPath,
+      event.provider,
+      useDriveRoot
+    );
+
+    return withAncestors.map(item => {
+      if (
+        item.isDirectory &&
+        item.path === cleanPath &&
+        (!item.cloudProvider || item.cloudProvider === event.provider)
+      ) {
+        return {
+          ...item,
+          folderId: cleanFolderId ?? item.folderId,
+          parentId: event.parentFolderId || item.parentId,
+          name: event.name?.trim() || item.name,
+          driveRoot: useDriveRoot,
+          isLoadingChildren: true,
+        };
+      }
+      return item;
+    });
   }
 
   /**
