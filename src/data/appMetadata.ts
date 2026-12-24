@@ -9,6 +9,11 @@
  */
 
 export const APP_NAME = 'FreshFood Rocks IDE' as const;
-export const APP_VERSION = '1.66' as const;
+export const APP_VERSION = '1.67' as const;
+export const APP_AUTHOR = 'David Ma' as const;
+export const APP_COPYRIGHT_YEAR = '2026' as const;
+export const APP_LICENSE_NAME = 'GNU GPLv3' as const;
+export const APP_LICENSE_SPDX = 'GPL-3.0-or-later' as const;
+export const APP_LICENSE_URL = 'https://www.gnu.org/licenses/gpl-3.0.en.html' as const;
 export const APP_TARGET_HOST = 'ide.freshfood.rocks' as const;
 export const APP_TARGET_URL = 'https://ide.freshfood.rocks' as const;

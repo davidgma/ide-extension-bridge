@@ -10,9 +10,19 @@
  */
 
 import React, { useEffect } from 'react';
-import { X, Radio, ShieldCheck, Globe } from 'lucide-react';
+import { X, Radio, ShieldCheck, Globe, Scale } from 'lucide-react';
 import { ExtensionHandshakeInfo, ExtensionStatus } from '../types/ide';
-import { APP_NAME, APP_TARGET_HOST, APP_TARGET_URL, APP_VERSION } from '../data/appMetadata';
+import {
+  APP_AUTHOR,
+  APP_COPYRIGHT_YEAR,
+  APP_LICENSE_NAME,
+  APP_LICENSE_SPDX,
+  APP_LICENSE_URL,
+  APP_NAME,
+  APP_TARGET_HOST,
+  APP_TARGET_URL,
+  APP_VERSION,
+} from '../data/appMetadata';
 import { H2_PROTOCOL_VERSION } from '../services/H2BridgeClient';
 
 interface AboutModalProps {
@@ -117,7 +127,27 @@ export const AboutModal: React.FC<AboutModalProps> = ({
                 <span>{APP_TARGET_HOST}</span>
               </a>
             </div>
+            <div className="flex items-center justify-between px-3 py-2">
+              <span className="text-slate-500 dark:text-zinc-400">License</span>
+              <a
+                href={APP_LICENSE_URL}
+                target="_blank"
+                rel="noreferrer"
+                title={`SPDX: ${APP_LICENSE_SPDX}`}
+                className="text-blue-600 dark:text-blue-400 hover:underline flex items-center gap-1"
+              >
+                <Scale className="w-3 h-3" aria-hidden="true" />
+                <span>
+                  {APP_LICENSE_NAME} ({APP_LICENSE_SPDX})
+                </span>
+              </a>
+            </div>
           </div>
+
+          <p className="text-[11px] text-slate-500 dark:text-zinc-400 leading-relaxed">
+            Copyright &copy; {APP_COPYRIGHT_YEAR} {APP_AUTHOR}. Licensed under the GNU General Public
+            License v3.0 or later.
+          </p>
         </div>
 
         <div className="px-5 py-3 border-t border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-900/60 flex justify-end">
