@@ -1,5 +1,5 @@
 /**
- * Monarch IDE Application Entry Point.
+ * FreshFood Rocks IDE Application Entry Point.
  * Mounts the React 19 root inside `<AppErrorBoundary>` with an explicit DOM container guard.
  *
  * Official Documentation:
@@ -14,7 +14,7 @@ import './index.css';
 
 const rootContainer = document.getElementById('root');
 if (!rootContainer) {
-  throw new Error('Monarch IDE failed to mount: #root element was not found in index.html.');
+  throw new Error('FreshFood Rocks IDE failed to mount: #root element was not found in index.html.');
 }
 
 createRoot(rootContainer).render(

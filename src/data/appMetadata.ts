@@ -9,6 +9,6 @@
  */
 
 export const APP_NAME = 'FreshFood Rocks IDE' as const;
-export const APP_VERSION = '1.65' as const;
+export const APP_VERSION = '1.66' as const;
 export const APP_TARGET_HOST = 'ide.freshfood.rocks' as const;
 export const APP_TARGET_URL = 'https://ide.freshfood.rocks' as const;

@@ -163,12 +163,13 @@ export const TabsBar: React.FC<TabsBarProps> = ({
 
   return (
     <div className="h-9 bg-slate-100 dark:bg-[#1b1b1e] border-b border-slate-200 dark:border-zinc-800/90 flex items-center justify-between select-auto overflow-hidden shrink-0">
-      {/* Scrollable Tabs Strip */}
-      <div
-        role="tablist"
-        aria-label="Open editor tabs"
-        className="flex items-center h-full overflow-x-auto no-scrollbar flex-1"
-      >
+      {/* Scrollable Tabs Strip + sibling New Tab button (kept outside role="tablist" for WAI-ARIA compliance) */}
+      <div className="flex items-center h-full overflow-x-auto no-scrollbar flex-1">
+        <div
+          role="tablist"
+          aria-label="Open editor tabs"
+          className="flex items-center h-full shrink-0"
+        >
         {openTabs.map(tab => {
           const isVirtual = Boolean(tab.kind && tab.kind !== 'file');
           const file = isVirtual ? undefined : filesById.get(tab.fileId);
@@ -293,18 +294,21 @@ export const TabsBar: React.FC<TabsBarProps> = ({
             </div>
           );
         })}
+        </div>
 
-        {/* Persistent + New Tab button immediately after the last tab (sticky when scrolling) */}
+        {/* Persistent + New Tab button immediately after the last tab (sticky with left divider when overflowing) */}
         {onNewTab && (
-          <button
-            type="button"
-            onClick={onNewTab}
-            aria-label="New tab"
-            title={newTabShortcut ? `New tab (${newTabShortcut})` : 'New tab'}
-            className="sticky right-0 h-full px-2.5 flex items-center justify-center shrink-0 bg-slate-100 dark:bg-[#1b1b1e] text-slate-500 dark:text-zinc-400 hover:bg-blue-100/80 dark:hover:bg-blue-950/70 hover:text-blue-700 dark:hover:text-blue-300 border-r border-transparent transition-colors"
-          >
-            <Plus className="w-4 h-4" />
-          </button>
+          <div className="sticky right-0 h-full flex items-center shrink-0 bg-slate-100 dark:bg-[#1b1b1e] border-l border-slate-200/80 dark:border-zinc-800/80 px-1">
+            <button
+              type="button"
+              onClick={onNewTab}
+              aria-label="New tab"
+              title={newTabShortcut ? `New tab (${newTabShortcut})` : 'New tab'}
+              className="h-7 w-7 flex items-center justify-center rounded-md text-slate-500 dark:text-zinc-400 hover:bg-blue-100 dark:hover:bg-blue-950/70 hover:text-blue-700 dark:hover:text-blue-300 transition-colors"
+            >
+              <Plus className="w-4 h-4" />
+            </button>
+          </div>
         )}
       </div>
 

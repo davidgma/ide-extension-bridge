@@ -13,11 +13,13 @@
 import React from 'react';
 import { SlidersHorizontal, X } from 'lucide-react';
 import {
+  CloudProvider,
   EditorTheme,
   H2DriveStatus,
   IdeSettings,
   UiColorMode,
 } from '../types/ide';
+import { DriveEntriesResult } from './CloudFolderPickerModal';
 import { PreferencesAppearanceSection } from './preferences/PreferencesAppearanceSection';
 import { PreferencesEditorSection } from './preferences/PreferencesEditorSection';
 import { PreferencesCloudSection } from './preferences/PreferencesCloudSection';
@@ -27,6 +29,13 @@ interface PreferencesPageProps {
   settings: IdeSettings;
   isBridgeConnected: boolean;
   drives?: Record<string, H2DriveStatus>;
+  availableDrives: CloudProvider[];
+  listDriveEntries: (params: {
+    provider: CloudProvider;
+    basePath?: string;
+    baseFolderId?: string;
+    maxDepth?: number;
+  }) => Promise<DriveEntriesResult>;
   onSetColorMode: (mode: UiColorMode) => void;
   onSetEditorTheme: (theme: EditorTheme) => void;
   onUpdateSettings: (patch: Partial<IdeSettings>) => void;
@@ -40,6 +49,8 @@ export const PreferencesPage: React.FC<PreferencesPageProps> = ({
   settings,
   isBridgeConnected,
   drives,
+  availableDrives,
+  listDriveEntries,
   onSetColorMode,
   onSetEditorTheme,
   onUpdateSettings,
@@ -99,7 +110,10 @@ export const PreferencesPage: React.FC<PreferencesPageProps> = ({
           />
           <PreferencesCloudSection
             settings={settings}
+            isBridgeConnected={isBridgeConnected}
             drives={drives}
+            availableDrives={availableDrives}
+            listDriveEntries={listDriveEntries}
             onUpdateSettings={onUpdateSettings}
           />
           <PreferencesBackupSection

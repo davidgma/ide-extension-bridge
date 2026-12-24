@@ -97,6 +97,7 @@ export class SettingsManager {
       directStartupDriveMode: 'all',
       directStartupDrive: '',
       knownBridgeDrives: [],
+      defaultStartupFolderDrive: 'pcloud',
       monarchShortcutFolder: 'tmp',
       customShortcuts: {},
     };
@@ -247,6 +248,16 @@ export class SettingsManager {
             )
           )
         : [],
+      defaultStartupFolderDrive:
+        typeof input.defaultStartupFolderDrive === 'string' &&
+        input.defaultStartupFolderDrive.trim() &&
+        input.defaultStartupFolderDrive.trim() !== 'all'
+          ? input.defaultStartupFolderDrive.trim()
+          : typeof input.directStartupDrive === 'string' &&
+              input.directStartupDrive.trim() &&
+              input.directStartupDrive.trim() !== 'all'
+            ? input.directStartupDrive.trim()
+            : defaults.defaultStartupFolderDrive,
       monarchShortcutFolder:
         typeof input.monarchShortcutFolder === 'string'
           ? fileSystemService.normalizeRelativePath(input.monarchShortcutFolder)

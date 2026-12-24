@@ -87,7 +87,8 @@ export interface H2SessionCallbacks {
     provider: CloudProvider,
     rootName: string,
     primaryRelativePath: string,
-    launchedItemType: 'folder' | 'file' | 'workspace'
+    launchedItemType: 'folder' | 'file' | 'workspace',
+    meta?: { isLaunchedScope: boolean }
   ) => void;
   onMonarchShortcutLaunched?: (info: { provider: CloudProvider }) => void;
   onDirectSessionStarted?: (info: {
@@ -400,6 +401,7 @@ export class H2SessionController {
     options?: {
       isIncremental?: boolean;
       driveRoot?: boolean;
+      isLaunchedScope?: boolean;
       fallbackProvider?: CloudProvider;
       fallbackRootName?: string;
       primaryRelativePathOverride?: string;
@@ -474,7 +476,8 @@ export class H2SessionController {
         provider,
         rootName,
         primaryRelativePath,
-        launchedItemType
+        launchedItemType,
+        { isLaunchedScope: Boolean(options?.isLaunchedScope) }
       );
     }
   }
@@ -519,6 +522,7 @@ export class H2SessionController {
   public requestWorkspaceTree = async ({
     provider,
     driveRoot = false,
+    isLaunchedScope = false,
     basePath,
     baseFolderId,
     maxDepth = 2,
@@ -528,6 +532,7 @@ export class H2SessionController {
   }: {
     provider?: CloudProvider;
     driveRoot?: boolean;
+    isLaunchedScope?: boolean;
     basePath?: string;
     baseFolderId?: string;
     maxDepth?: number;
@@ -550,6 +555,7 @@ export class H2SessionController {
       this.applyTreeResult(res, {
         isIncremental: Boolean(basePath),
         driveRoot,
+        isLaunchedScope,
         fallbackProvider: provider,
         fallbackRootName,
         primaryRelativePathOverride,
@@ -826,6 +832,7 @@ export class H2SessionController {
           await this.requestWorkspaceTree({
             provider: effectiveProvider,
             driveRoot: false,
+            isLaunchedScope: Boolean(scope && !isMonarchShortcut),
             maxDepth: 2,
             primaryRelativePathOverride: effectivePrimaryPath,
             launchedItemTypeOverride: effectiveItemType,
@@ -971,15 +978,17 @@ export class H2SessionController {
     basePath,
     baseFolderId,
     maxDepth = 1,
+    silentError = false,
   }: {
     provider: CloudProvider;
     driveRoot?: boolean;
     basePath: string;
     baseFolderId?: string;
     maxDepth?: number;
-  }): Promise<void> => {
+    silentError?: boolean;
+  }): Promise<boolean> => {
     const client = this.client;
-    if (!client) return;
+    if (!client) return false;
 
     const cleanBase = this.fs.normalizeRelativePath(basePath || '');
     try {
@@ -990,7 +999,17 @@ export class H2SessionController {
         baseFolderId: baseFolderId || undefined,
         maxDepth,
       });
-      if (this.client !== client) return;
+      if (this.client !== client) return false;
+      if (!res.success) {
+        if (!silentError) {
+          this.getCallbacks().onFolderChildrenLoadError?.(
+            cleanBase,
+            res.error || 'Failed to open pushed folder',
+            provider
+          );
+        }
+        return false;
+      }
       this.applyTreeResult(
         {
           ...res,
@@ -1004,13 +1023,17 @@ export class H2SessionController {
           fallbackProvider: provider,
         }
       );
+      return true;
     } catch (err) {
-      if (this.client !== client) return;
-      this.getCallbacks().onFolderChildrenLoadError?.(
-        cleanBase,
-        getErrorMessage(err, 'Failed to open pushed folder'),
-        provider
-      );
+      if (this.client !== client) return false;
+      if (!silentError) {
+        this.getCallbacks().onFolderChildrenLoadError?.(
+          cleanBase,
+          getErrorMessage(err, 'Failed to open pushed folder'),
+          provider
+        );
+      }
+      return false;
     }
   };
 

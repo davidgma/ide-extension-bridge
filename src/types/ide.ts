@@ -323,6 +323,8 @@ export interface IdeSettings {
   directStartupDrive: string;
   /** Locally cached list of drive keys discovered from Clockie H2 for offline preferences UI */
   knownBridgeDrives: string[];
+  /** Cloud or local drive key paired with the default startup / new-file folder (e.g. 'pcloud', 'gdrive', 'local') */
+  defaultStartupFolderDrive: string;
   /** Default folder shown in Explorer and pre-filled in Save As on direct bridge startup and Clockie H2 shortcut launches */
   monarchShortcutFolder: string;
   /** User-defined keyboard shortcut overrides keyed by command ID (e.g. { "file.save": "Alt+S" }) */

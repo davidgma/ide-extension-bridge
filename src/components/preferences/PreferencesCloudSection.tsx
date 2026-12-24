@@ -7,32 +7,76 @@
  * - React: https://react.dev/reference/react
  */
 
-import React, { useMemo } from 'react';
+import React, { useMemo, useState } from 'react';
 import { Cloud, Check, FolderOpen } from 'lucide-react';
-import { DirectStartupDriveMode, H2DriveStatus, IdeSettings } from '../../types/ide';
+import {
+  CloudProvider,
+  DirectStartupDriveMode,
+  H2DriveStatus,
+  IdeSettings,
+} from '../../types/ide';
 import { fileSystemService } from '../../services/FileSystemService';
+import { CloudFolderPickerModal, DriveEntriesResult } from '../CloudFolderPickerModal';
 
 interface PreferencesCloudSectionProps {
   settings: IdeSettings;
+  isBridgeConnected: boolean;
   drives?: Record<string, H2DriveStatus>;
+  availableDrives: CloudProvider[];
+  listDriveEntries: (params: {
+    provider: CloudProvider;
+    basePath?: string;
+    baseFolderId?: string;
+    maxDepth?: number;
+  }) => Promise<DriveEntriesResult>;
   onUpdateSettings: (patch: Partial<IdeSettings>) => void;
 }
 
 export const PreferencesCloudSection: React.FC<PreferencesCloudSectionProps> = ({
   settings,
+  isBridgeConnected,
   drives,
+  availableDrives,
+  listDriveEntries,
   onUpdateSettings,
 }) => {
+  const [isFolderPickerOpen, setIsFolderPickerOpen] = useState(false);
+
   const availableDriveKeys = useMemo(() => {
     const merged = [
       ...Object.keys(drives || {}),
       ...(settings.knownBridgeDrives || []),
       ...(settings.directStartupDrive ? [settings.directStartupDrive] : []),
+      ...(settings.defaultStartupFolderDrive ? [settings.defaultStartupFolderDrive] : []),
     ]
       .map(d => d.trim())
       .filter(d => Boolean(d) && d !== 'all');
     return Array.from(new Set(merged));
-  }, [drives, settings.knownBridgeDrives, settings.directStartupDrive]);
+  }, [
+    drives,
+    settings.knownBridgeDrives,
+    settings.directStartupDrive,
+    settings.defaultStartupFolderDrive,
+  ]);
+
+  // Real drive key displayed before the default startup folder path (never a placeholder like "drive:/")
+  const effectiveFolderDrive = useMemo(() => {
+    const explicit = settings.defaultStartupFolderDrive?.trim();
+    if (explicit && explicit !== 'all') return explicit;
+    if (settings.directStartupDriveMode === 'single' && settings.directStartupDrive) {
+      return settings.directStartupDrive;
+    }
+    const firstConnected = availableDriveKeys.find(key => drives?.[key]?.connected);
+    return firstConnected || availableDriveKeys[0] || 'pcloud';
+  }, [
+    settings.defaultStartupFolderDrive,
+    settings.directStartupDriveMode,
+    settings.directStartupDrive,
+    availableDriveKeys,
+    drives,
+  ]);
+
+  const canBrowseFolders = isBridgeConnected && availableDrives.length > 0;
 
   const handleSelectStartupMode = (mode: DirectStartupDriveMode) => {
     if (mode === 'single' && !settings.directStartupDrive && availableDriveKeys.length > 0) {
@@ -236,10 +280,8 @@ export const PreferencesCloudSection: React.FC<PreferencesCloudSectionProps> = (
 
           <div className="flex flex-wrap items-center gap-2">
             <div className="flex items-center flex-1 min-w-[220px] rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 overflow-hidden focus-within:ring-2 focus-within:ring-blue-500/50">
-              <span className="px-2.5 py-1.5 bg-slate-100 dark:bg-zinc-900 border-r border-slate-200 dark:border-zinc-800 text-[11px] font-mono text-slate-500 dark:text-zinc-400 shrink-0">
-                {settings.directStartupDriveMode === 'single' && settings.directStartupDrive
-                  ? `${settings.directStartupDrive}:/`
-                  : 'drive:/'}
+              <span className="px-2.5 py-1.5 bg-slate-100 dark:bg-zinc-900 border-r border-slate-200 dark:border-zinc-800 text-[11px] font-mono text-slate-600 dark:text-zinc-300 shrink-0">
+                {effectiveFolderDrive}:/
               </span>
               <input
                 type="text"
@@ -256,38 +298,46 @@ export const PreferencesCloudSection: React.FC<PreferencesCloudSectionProps> = (
                     ),
                   })
                 }
-                placeholder="tmp (leave empty for drive root)"
+                placeholder="(drive root)"
                 aria-label="Default startup and new-file folder"
                 className="flex-1 px-2.5 py-1.5 bg-transparent text-xs font-mono text-slate-900 dark:text-white outline-none"
               />
             </div>
+
             <button
               type="button"
-              aria-pressed={settings.monarchShortcutFolder === 'tmp'}
-              onClick={() => onUpdateSettings({ monarchShortcutFolder: 'tmp' })}
-              className={`px-2.5 py-1.5 rounded-lg border text-xs font-mono transition ${
-                settings.monarchShortcutFolder === 'tmp'
-                  ? 'bg-emerald-600 text-white border-emerald-500 font-semibold'
-                  : 'bg-slate-50 dark:bg-zinc-900 text-slate-700 dark:text-zinc-300 border-slate-300 dark:border-zinc-700 hover:border-emerald-400'
-              }`}
+              disabled={!canBrowseFolders}
+              onClick={() => setIsFolderPickerOpen(true)}
+              title={
+                canBrowseFolders
+                  ? 'Browse connected drives and choose a default folder'
+                  : 'Connect to Clockie H2 Extension Bridge to browse folders'
+              }
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-blue-500/40 bg-blue-50 dark:bg-blue-950/50 hover:bg-blue-100 dark:hover:bg-blue-950/80 text-blue-700 dark:text-blue-300 text-xs font-medium transition disabled:opacity-45 disabled:pointer-events-none shrink-0"
             >
-              Default (tmp)
-            </button>
-            <button
-              type="button"
-              aria-pressed={settings.monarchShortcutFolder === ''}
-              onClick={() => onUpdateSettings({ monarchShortcutFolder: '' })}
-              className={`px-2.5 py-1.5 rounded-lg border text-xs font-mono transition ${
-                settings.monarchShortcutFolder === ''
-                  ? 'bg-blue-600 text-white border-blue-500 font-semibold'
-                  : 'bg-slate-50 dark:bg-zinc-900 text-slate-700 dark:text-zinc-300 border-slate-300 dark:border-zinc-700 hover:border-blue-400'
-              }`}
-            >
-              Root (/)
+              <FolderOpen className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>Choose Folder...</span>
             </button>
           </div>
         </div>
       </div>
+
+      <CloudFolderPickerModal
+        isOpen={isFolderPickerOpen}
+        title="Choose Default Startup / New-File Folder"
+        availableDrives={availableDrives}
+        initialProvider={effectiveFolderDrive}
+        initialFolder={settings.monarchShortcutFolder}
+        listDriveEntries={listDriveEntries}
+        onSelectFolder={(provider, folderPath) => {
+          onUpdateSettings({
+            defaultStartupFolderDrive: provider,
+            monarchShortcutFolder: fileSystemService.normalizeRelativePath(folderPath),
+          });
+          setIsFolderPickerOpen(false);
+        }}
+        onClose={() => setIsFolderPickerOpen(false)}
+      />
     </section>
   );
 };

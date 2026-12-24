@@ -175,7 +175,8 @@ export default function App() {
         basePath: string;
         baseFolderId?: string;
         maxDepth?: number;
-      }) => Promise<void>)
+        silentError?: boolean;
+      }) => Promise<boolean>)
     | null
   >(null);
   const driveRootActiveRef = useRef<boolean>(false);
@@ -386,10 +387,13 @@ export default function App() {
       const cleanTarget = fileSystemService.normalizeRelativePath(
         settingsRef.current.monarchShortcutFolder || ''
       );
+      const configuredDrive = (settingsRef.current.defaultStartupFolderDrive || '').trim();
       const targetProvider: CloudProvider =
-        provider && provider !== 'all'
-          ? provider
-          : settingsRef.current.directStartupDrive || 'all';
+        configuredDrive && configuredDrive !== 'all'
+          ? configuredDrive
+          : provider && provider !== 'all'
+            ? provider
+            : settingsRef.current.directStartupDrive || '';
 
       setSelectedFolder({
         provider: targetProvider === 'all' ? '' : targetProvider,
@@ -399,7 +403,7 @@ export default function App() {
 
       if (loadingTree && cleanTarget) {
         pendingShortcutTargetRef.current = {
-          provider: targetProvider,
+          provider: targetProvider || 'all',
           folderPath: cleanTarget,
           isDirectDefault: true,
         };
@@ -407,7 +411,14 @@ export default function App() {
         pendingShortcutTargetRef.current = null;
       }
     },
-    onWorkspaceTreeLoaded: (incomingItems, provider, rootName, primaryRelativePath) => {
+    onWorkspaceTreeLoaded: (
+      incomingItems,
+      provider,
+      rootName,
+      primaryRelativePath,
+      _launchedItemType,
+      treeMeta
+    ) => {
       setMoveConflict(null);
 
       // Remove untouched auto-opened untitled tab when a real Clockie H2 launched scope arrives
@@ -422,11 +433,14 @@ export default function App() {
         const autoFile = baseFiles.find(f => f.id === autoId);
         const autoContent = latestContentByIdRef.current[autoId] ?? autoFile?.content ?? '';
         const isUntouched = Boolean(autoFile?.isUntitled && !autoFile.isDirty && autoContent === '');
-        const isLaunchedScope = Boolean(primaryRelativePath) || incomingItems.length > 0;
+        const isLaunchedScope = Boolean(treeMeta?.isLaunchedScope);
         if (isUntouched && isLaunchedScope) {
           baseFiles = baseFiles.filter(f => f.id !== autoId);
           baseTabs = baseTabs.filter(t => t.fileId !== autoId);
           delete latestContentByIdRef.current[autoId];
+          if (untitledCounterRef.current === 2) {
+            untitledCounterRef.current = 1;
+          }
           if (activeTabIdRef.current === autoId) {
             commitActiveTabId(null);
           }
@@ -485,14 +499,26 @@ export default function App() {
           shortcutTarget.provider === 'all' ||
           provider === shortcutTarget.provider);
 
-      if (shortcutTarget && matchesShortcutProvider) {
+      if (shortcutTarget && !matchesShortcutProvider) {
+        // Default save folder targets another drive than the single loaded drive; keep Save As target intact
+        pendingShortcutTargetRef.current = null;
+        setSelectedFolder({
+          provider: shortcutTarget.provider === 'all' ? '' : shortcutTarget.provider,
+          path: fileSystemService.normalizeRelativePath(shortcutTarget.folderPath),
+          folderId: undefined,
+        });
+      } else if (shortcutTarget && matchesShortcutProvider) {
         pendingShortcutTargetRef.current = null;
         const desiredPath = fileSystemService.normalizeRelativePath(shortcutTarget.folderPath);
         if (desiredPath) {
           const preferredProv =
             shortcutTarget.provider && shortcutTarget.provider !== 'all'
               ? shortcutTarget.provider
-              : settingsRef.current.directStartupDrive || 'pcloud';
+              : provider && provider !== 'all'
+                ? provider
+                : settingsRef.current.defaultStartupFolderDrive ||
+                  settingsRef.current.directStartupDrive ||
+                  'pcloud';
           const matchesProvider = (item: CloudFile) =>
             !provider || provider === 'all'
               ? true
@@ -534,6 +560,50 @@ export default function App() {
               expand: true,
               nonce: Date.now() + Math.random(),
             });
+          } else if (preferredProv && preferredProv !== 'all' && openFolderTargetRef.current) {
+            // Folder may exist deeper than initial maxDepth: 2 — probe lazily before falling back to root
+            const probeProvider = preferredProv;
+            const isDirectDefault = Boolean(shortcutTarget.isDirectDefault);
+            void (async () => {
+              const found = await openFolderTargetRef.current?.({
+                provider: probeProvider,
+                driveRoot: true,
+                basePath: desiredPath,
+                maxDepth: 1,
+                silentError: true,
+              });
+
+              if (found) {
+                commitFiles(prev =>
+                  workspaceFileController.ensureFolderNodes(prev, desiredPath, probeProvider, true)
+                );
+                const resolvedDir = filesRef.current.find(
+                  item =>
+                    item.isDirectory &&
+                    item.path === desiredPath &&
+                    (!item.cloudProvider || item.cloudProvider === probeProvider)
+                );
+                setSelectedFolder({
+                  provider: probeProvider,
+                  path: desiredPath,
+                  folderId: resolvedDir?.folderId,
+                });
+                setNavigateToFolderSignal({
+                  provider: probeProvider,
+                  path: desiredPath,
+                  expand: true,
+                  nonce: Date.now() + Math.random(),
+                });
+              } else {
+                const fallbackProv = provider === 'all' ? probeProvider : provider;
+                setSelectedFolder({ provider: fallbackProv, path: '', folderId: undefined });
+                notify(
+                  isDirectDefault
+                    ? `Default startup folder "${probeProvider}:/${desiredPath}" was not found; using root.`
+                    : `Shortcut folder "${desiredPath}" was not found on ${probeProvider}; using root.`
+                );
+              }
+            })();
           } else {
             const fallbackProv = provider === 'all' ? '' : provider;
             setSelectedFolder({ provider: fallbackProv, path: '', folderId: undefined });
@@ -545,7 +615,12 @@ export default function App() {
           }
         } else {
           setSelectedFolder({
-            provider: provider === 'all' ? '' : provider,
+            provider:
+              shortcutTarget.provider && shortcutTarget.provider !== 'all'
+                ? shortcutTarget.provider
+                : provider === 'all'
+                  ? ''
+                  : provider,
             path: '',
             folderId: undefined,
           });
@@ -3067,6 +3142,8 @@ export default function App() {
                     settings={settings}
                     isBridgeConnected={extensionStatus === 'connected'}
                     drives={handshakeInfo?.drives}
+                    availableDrives={connectedDrives}
+                    listDriveEntries={listDriveEntries}
                     onSetColorMode={mode => {
                       setColorMode(mode);
                       notify(`Switched to ${mode === 'light' ? 'Light' : 'Dark'} mode`);
