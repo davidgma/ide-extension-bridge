@@ -1,5 +1,5 @@
 /**
- * Main Application Entry & Workspace Orchestrator for FreshFood Rocks - Monarch IDE.
+ * Main Application Entry & Workspace Orchestrator for FreshFood Rocks IDE.
  *
  * Thin top-level React coordinator connecting:
  * - Clockie H2 Bridge Protocol v1.6 (`useExtensionBridge` / `H2SessionController`)
@@ -179,10 +179,17 @@ export default function App() {
     | null
   >(null);
   const driveRootActiveRef = useRef<boolean>(false);
-  const handleNewFileRef = useRef<(kind?: 'txt' | 'md') => void>(() => {});
-  const pendingShortcutTargetRef = useRef<{ provider: CloudProvider; folderPath: string } | null>(
-    null
+  const handleNewFileRef = useRef<(kind?: 'txt' | 'md', options?: { silent?: boolean }) => string>(
+    () => ''
   );
+  const autoOpenedUntitledIdRef = useRef<string | null>(null);
+  const hasAutoOpenedStartupRef = useRef<boolean>(false);
+  const isDirectOrShortcutStartupRef = useRef<boolean>(false);
+  const pendingShortcutTargetRef = useRef<{
+    provider: CloudProvider;
+    folderPath: string;
+    isDirectDefault?: boolean;
+  } | null>(null);
   const untitledCounterRef = useRef<number>(1);
   const latestContentByIdRef = useRef<Record<string, string>>({});
   const tabHistoryRef = useRef<TabHistoryManager>(new TabHistoryManager(20));
@@ -346,19 +353,89 @@ export default function App() {
     onDrivesDiscovered: handleDrivesDiscovered,
     onStartupSkippedNotice: notify,
     onMonarchShortcutLaunched: ({ provider }) => {
-      handleNewFileRef.current();
+      isDirectOrShortcutStartupRef.current = true;
+      const autoId = autoOpenedUntitledIdRef.current;
+      autoOpenedUntitledIdRef.current = null;
+      if (autoId && openTabsRef.current.some(t => t.fileId === autoId)) {
+        commitActiveTabId(autoId);
+        setEditorFocusSignal({ fileId: autoId, nonce: Date.now() + Math.random() });
+      } else {
+        handleNewFileRef.current('txt');
+      }
       setSelectedDrive(provider);
       const cleanTarget = fileSystemService.normalizeRelativePath(
         settingsRef.current.monarchShortcutFolder || ''
       );
       setSelectedFolder({ provider, path: cleanTarget, folderId: undefined });
-      pendingShortcutTargetRef.current = { provider, folderPath: cleanTarget };
+      pendingShortcutTargetRef.current = {
+        provider,
+        folderPath: cleanTarget,
+        isDirectDefault: false,
+      };
+    },
+    onDirectSessionStarted: ({ provider, loadingTree }) => {
+      isDirectOrShortcutStartupRef.current = true;
+      const autoId = autoOpenedUntitledIdRef.current;
+      autoOpenedUntitledIdRef.current = null;
+      if (autoId && openTabsRef.current.some(t => t.fileId === autoId)) {
+        commitActiveTabId(autoId);
+      } else if (openTabsRef.current.length === 0) {
+        handleNewFileRef.current('txt', { silent: true });
+      }
+
+      const cleanTarget = fileSystemService.normalizeRelativePath(
+        settingsRef.current.monarchShortcutFolder || ''
+      );
+      const targetProvider: CloudProvider =
+        provider && provider !== 'all'
+          ? provider
+          : settingsRef.current.directStartupDrive || 'all';
+
+      setSelectedFolder({
+        provider: targetProvider === 'all' ? '' : targetProvider,
+        path: cleanTarget,
+        folderId: undefined,
+      });
+
+      if (loadingTree && cleanTarget) {
+        pendingShortcutTargetRef.current = {
+          provider: targetProvider,
+          folderPath: cleanTarget,
+          isDirectDefault: true,
+        };
+      } else {
+        pendingShortcutTargetRef.current = null;
+      }
     },
     onWorkspaceTreeLoaded: (incomingItems, provider, rootName, primaryRelativePath) => {
       setMoveConflict(null);
+
+      // Remove untouched auto-opened untitled tab when a real Clockie H2 launched scope arrives
+      const autoId = autoOpenedUntitledIdRef.current;
+      const keepAutoUntitled = isDirectOrShortcutStartupRef.current;
+      autoOpenedUntitledIdRef.current = null;
+      isDirectOrShortcutStartupRef.current = false;
+
+      let baseFiles = filesRef.current;
+      let baseTabs = openTabsRef.current;
+      if (autoId && !keepAutoUntitled) {
+        const autoFile = baseFiles.find(f => f.id === autoId);
+        const autoContent = latestContentByIdRef.current[autoId] ?? autoFile?.content ?? '';
+        const isUntouched = Boolean(autoFile?.isUntitled && !autoFile.isDirty && autoContent === '');
+        const isLaunchedScope = Boolean(primaryRelativePath) || incomingItems.length > 0;
+        if (isUntouched && isLaunchedScope) {
+          baseFiles = baseFiles.filter(f => f.id !== autoId);
+          baseTabs = baseTabs.filter(t => t.fileId !== autoId);
+          delete latestContentByIdRef.current[autoId];
+          if (activeTabIdRef.current === autoId) {
+            commitActiveTabId(null);
+          }
+        }
+      }
+
       const reconciled = workspaceFileController.reconcileWorkspaceTree(
-        filesRef.current,
-        openTabsRef.current,
+        baseFiles,
+        baseTabs,
         incomingItems,
         primaryRelativePath
       );
@@ -370,8 +447,9 @@ export default function App() {
       setWorkspaceName(rootName || 'Cloud Workspace');
 
       const resolvedPrimary = reconciled.resolvedPrimaryFile;
-      commitOpenTabs(prevTabs => {
-        const updatedTabs = prevTabs.map(t => {
+      const prunedTabs = baseTabs;
+      commitOpenTabs(() => {
+        const updatedTabs = prunedTabs.map(t => {
           const meta = reconciled.relinkedTabMeta.get(t.fileId);
           return meta ? { ...t, path: meta.path, title: meta.title } : t;
         });
@@ -397,28 +475,54 @@ export default function App() {
         }
       }
 
-      // Highlight & expand configured shortcut folder, primary file's parent, or launched folder
+      // Highlight & expand configured startup/shortcut folder, primary file's parent, or launched folder
       const shortcutTarget = pendingShortcutTargetRef.current;
-      if (shortcutTarget && (!provider || provider === shortcutTarget.provider)) {
+      const matchesShortcutProvider =
+        shortcutTarget &&
+        (!provider ||
+          provider === 'all' ||
+          !shortcutTarget.provider ||
+          shortcutTarget.provider === 'all' ||
+          provider === shortcutTarget.provider);
+
+      if (shortcutTarget && matchesShortcutProvider) {
         pendingShortcutTargetRef.current = null;
         const desiredPath = fileSystemService.normalizeRelativePath(shortcutTarget.folderPath);
         if (desiredPath) {
+          const preferredProv =
+            shortcutTarget.provider && shortcutTarget.provider !== 'all'
+              ? shortcutTarget.provider
+              : settingsRef.current.directStartupDrive || 'pcloud';
+          const matchesProvider = (item: CloudFile) =>
+            !provider || provider === 'all'
+              ? true
+              : !item.cloudProvider || item.cloudProvider === provider;
+
           const matchedDir =
             incomingItems.find(
               item =>
                 item.isDirectory &&
                 item.path === desiredPath &&
-                (!item.cloudProvider || item.cloudProvider === provider)
+                item.cloudProvider === preferredProv
             ) ||
             incomingItems.find(
               item =>
                 item.isDirectory &&
                 item.path.toLowerCase() === desiredPath.toLowerCase() &&
-                (!item.cloudProvider || item.cloudProvider === provider)
+                item.cloudProvider === preferredProv
+            ) ||
+            incomingItems.find(
+              item => item.isDirectory && item.path === desiredPath && matchesProvider(item)
+            ) ||
+            incomingItems.find(
+              item =>
+                item.isDirectory &&
+                item.path.toLowerCase() === desiredPath.toLowerCase() &&
+                matchesProvider(item)
             );
 
           if (matchedDir) {
-            const targetProv = matchedDir.cloudProvider || provider;
+            const targetProv = matchedDir.cloudProvider || (provider === 'all' ? '' : provider);
             setSelectedFolder({
               provider: targetProv,
               path: matchedDir.path,
@@ -431,11 +535,20 @@ export default function App() {
               nonce: Date.now() + Math.random(),
             });
           } else {
-            setSelectedFolder({ provider, path: '', folderId: undefined });
-            notify(`Shortcut folder "${desiredPath}" was not found on ${provider}; using root.`);
+            const fallbackProv = provider === 'all' ? '' : provider;
+            setSelectedFolder({ provider: fallbackProv, path: '', folderId: undefined });
+            notify(
+              shortcutTarget.isDirectDefault
+                ? `Default startup folder "${desiredPath}" was not found; using root.`
+                : `Shortcut folder "${desiredPath}" was not found on ${provider}; using root.`
+            );
           }
         } else {
-          setSelectedFolder({ provider, path: '', folderId: undefined });
+          setSelectedFolder({
+            provider: provider === 'all' ? '' : provider,
+            path: '',
+            folderId: undefined,
+          });
         }
       } else if (resolvedPrimary) {
         const parentPath = fileSystemService.normalizeRelativePath(
@@ -1580,7 +1693,7 @@ export default function App() {
 
   // Create standalone untitled scratchpad file
   const handleNewFile = useCallback(
-    (kind: 'txt' | 'md' = 'txt') => {
+    (kind: 'txt' | 'md' = 'txt', options?: { silent?: boolean }): string => {
       const num = untitledCounterRef.current++;
       const newFile = workspaceFileController.createUntitledFile(kind, num);
       latestContentByIdRef.current[newFile.id] = '';
@@ -1597,7 +1710,10 @@ export default function App() {
       ]);
       commitActiveTabId(newFile.id);
       setEditorFocusSignal({ fileId: newFile.id, nonce: Date.now() + Math.random() });
-      notify(`New ${kind === 'md' ? 'Markdown' : 'text'} file: ${newFile.name}`);
+      if (!options?.silent) {
+        notify(`New ${kind === 'md' ? 'Markdown' : 'text'} file: ${newFile.name}`);
+      }
+      return newFile.id;
     },
     [commitFiles, commitOpenTabs, commitActiveTabId, notify]
   );
@@ -1607,6 +1723,17 @@ export default function App() {
 
   useEffect(() => {
     handleNewFileRef.current = handleNewFile;
+  }, [handleNewFile]);
+
+  // Open an untitled text file immediately on manual load (offline or awaiting bridge handshake).
+  // If Clockie H2 responds with a launchedScope file/folder, the untouched tab is replaced cleanly.
+  useEffect(() => {
+    if (hasAutoOpenedStartupRef.current) return;
+    hasAutoOpenedStartupRef.current = true;
+    if (openTabsRef.current.length === 0) {
+      const createdId = handleNewFile('txt', { silent: true });
+      autoOpenedUntitledIdRef.current = createdId;
+    }
   }, [handleNewFile]);
 
   // Content edits
@@ -2875,7 +3002,12 @@ export default function App() {
               'file.closeTab',
               settings.customShortcuts
             )}
+            newTabShortcut={shortcutEngine.getEffectivePrimaryShortcut(
+              'file.newTab',
+              settings.customShortcuts
+            )}
             onSelectTab={handleSelectTab}
+            onNewTab={handleNewTextFile}
             onCloseTab={handleCloseTab}
             onCloseAllTabs={handleCloseAllTabs}
             onCloseOtherTabs={handleCloseOtherTabs}

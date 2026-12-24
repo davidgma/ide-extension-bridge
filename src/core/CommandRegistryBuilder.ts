@@ -539,7 +539,7 @@ export class CommandRegistryBuilder {
       {
         id: 'help.about',
         category: 'Help',
-        label: 'About Monarch IDE',
+        label: 'About FreshFood Rocks IDE',
         shortcut: sc('help.about'),
         action: ctx.onOpenAbout,
       },

@@ -90,6 +90,11 @@ export interface H2SessionCallbacks {
     launchedItemType: 'folder' | 'file' | 'workspace'
   ) => void;
   onMonarchShortcutLaunched?: (info: { provider: CloudProvider }) => void;
+  onDirectSessionStarted?: (info: {
+    provider: CloudProvider;
+    driveMode: DirectStartupDriveMode;
+    loadingTree: boolean;
+  }) => void;
   onFolderChildrenLoaded?: (
     basePath: string,
     provider: CloudProvider,
@@ -704,7 +709,7 @@ export class H2SessionController {
 
     try {
       const startTs = performance.now();
-      const res = await client.connect('FreshFood Rocks - Monarch IDE');
+      const res = await client.connect('FreshFood Rocks IDE');
       const latencyMs = Math.round(performance.now() - startTs);
 
       // Guard against a newer startBridge() / stopBridge() / pagehide that superseded this connect
@@ -733,12 +738,13 @@ export class H2SessionController {
         const effectivePrimaryPath = scope?.primaryRelativePath ?? res.primaryRelativePath ?? '';
         const normalizedPrimaryPath = this.fs.normalizeRelativePath(effectivePrimaryPath);
 
-        // Custom shortcut launch: pcloud file "Monarch IDE" starts a fresh untitled editor
-        // immediately while asynchronously loading the pcloud root tree in the background.
+        // Custom shortcut launch: pcloud file "FreshFood Rocks IDE" (or legacy "Monarch IDE")
+        // starts a fresh untitled editor immediately while asynchronously loading pcloud root.
         const isMonarchShortcut =
           effectiveProvider === 'pcloud' &&
           effectiveItemType === 'file' &&
-          normalizedPrimaryPath === 'Monarch IDE';
+          (normalizedPrimaryPath === 'Monarch IDE' ||
+            normalizedPrimaryPath === 'FreshFood Rocks IDE');
 
         const canLoadSingleDrive =
           Boolean(chosenDrive) &&
@@ -791,7 +797,7 @@ export class H2SessionController {
             'H2_SYSTEM_EVENT',
             {
               message:
-                'Monarch IDE shortcut detected on pcloud: opening new untitled file & loading pcloud root asynchronously.',
+                'FreshFood Rocks IDE shortcut detected on pcloud: opening new untitled file & loading pcloud root asynchronously.',
               provider: effectiveProvider,
               launchedItemType: effectiveItemType,
               primaryRelativePath: normalizedPrimaryPath,
@@ -810,6 +816,13 @@ export class H2SessionController {
             fallbackRootName: 'pcloud Root',
           });
         } else if (!isDirectMode || startupMode === 'all') {
+          if (isDirectMode) {
+            callbacks.onDirectSessionStarted?.({
+              provider: initialProvider,
+              driveMode: startupMode,
+              loadingTree: true,
+            });
+          }
           await this.requestWorkspaceTree({
             provider: effectiveProvider,
             driveRoot: false,
@@ -819,6 +832,11 @@ export class H2SessionController {
             fallbackRootName: effectiveRootName,
           });
         } else if (startupMode === 'single' && canLoadSingleDrive) {
+          callbacks.onDirectSessionStarted?.({
+            provider: chosenDrive,
+            driveMode: startupMode,
+            loadingTree: true,
+          });
           await this.requestWorkspaceTree({
             provider: chosenDrive,
             driveRoot: true,
@@ -828,6 +846,11 @@ export class H2SessionController {
             fallbackRootName: `${chosenDrive} Root`,
           });
         } else {
+          callbacks.onDirectSessionStarted?.({
+            provider: initialProvider,
+            driveMode: startupMode,
+            loadingTree: false,
+          });
           const skipNotice =
             startupMode === 'none'
               ? 'Bridge connected — select a drive in Explorer to load files.'

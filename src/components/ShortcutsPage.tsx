@@ -263,7 +263,7 @@ export const ShortcutsPage: React.FC<ShortcutsPageProps> = ({
             </h1>
             <p className="text-xs text-slate-500 dark:text-zinc-400">
               {mode === 'system'
-                ? 'Standardised Monarch IDE & Monaco built-in keyboard shortcuts (supports two-key chords).'
+                ? 'Standardised FreshFood Rocks IDE & Monaco built-in keyboard shortcuts (supports two-key chords).'
                 : 'Record custom single-key or two-key chord overrides. Saved automatically in Preferences.'}
             </p>
           </div>

@@ -258,7 +258,7 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
 
           <div>
             <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
-              FreshFood Rocks <span className="text-emerald-600 dark:text-emerald-400">Monarch IDE</span>
+              FreshFood Rocks <span className="text-emerald-600 dark:text-emerald-400">IDE</span>
             </h1>
             <p className="text-xs text-slate-500 dark:text-zinc-400 mt-2 font-mono">
               Target Host:{' '}

@@ -19,9 +19,9 @@ export const INITIAL_CLOUD_FILES: CloudFile[] = [
     mimeType: 'text/markdown',
     contentLoaded: true,
     lastModified: '2026-12-16 08:00',
-    content: `# FreshFood Rocks - Monarch IDE & Cloud Studio
+    content: `# FreshFood Rocks IDE
 
-Welcome to **Monarch IDE & Cloud Studio**, deployed at [ide.freshfood.rocks](https://ide.freshfood.rocks).
+Welcome to **FreshFood Rocks IDE**, deployed at [ide.freshfood.rocks](https://ide.freshfood.rocks).
 
 This single-page cloud engineering environment connects to Chrome extensions implementing the **Clockie H2 Bridge Protocol v1.6 (\`H2_CLOUD_BRIDGE\`)**, using clean URLs with per-tab \`sessionStorage\` session binding.
 
@@ -63,7 +63,7 @@ This single-page cloud engineering environment connects to Chrome extensions imp
     contentLoaded: true,
     lastModified: '2026-12-16 08:00',
     content: `/**
- * FreshFood Rocks - Monarch Cloud Stream Engine
+ * FreshFood Rocks - Cloud Stream Engine
  * Handles real-time telemetry, cache validation, and data pipelines.
  */
 
@@ -208,7 +208,7 @@ if __name__ == "__main__":
     FreshFood<tspan fill="#34d399">.rocks</tspan>
   </text>
   <text x="116" y="78" font-family="Fira Code, monospace" font-weight="600" font-size="13" fill="url(#monarchGrad)" letter-spacing="1.5">
-    Monarch Cloud Studio IDE
+    FreshFood Rocks IDE
   </text>
 
   <rect x="116" y="90" width="8" height="8" rx="4" fill="#10b981"/>

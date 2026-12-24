@@ -383,7 +383,7 @@ export const IDE_SHORTCUT_COMMANDS: readonly ShortcutCommandDefinition[] = [
     id: 'help.about',
     category: 'Help',
     label: 'About',
-    description: 'Show Monarch IDE version and bridge connection summary',
+    description: 'Show FreshFood Rocks IDE version and bridge connection summary',
     defaultShortcut: 'Alt+H A',
   },
 ] as const;

@@ -206,7 +206,7 @@ export const WorkspaceModalsHost: React.FC<WorkspaceModalsHostProps> = ({
         onOpenSystemShortcuts={onOpenSystemShortcuts}
       />
 
-      {/* About Monarch IDE Modal */}
+      {/* About FreshFood Rocks IDE Modal */}
       <AboutModal
         isOpen={isAboutOpen}
         extensionStatus={extensionStatus}

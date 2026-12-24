@@ -1,5 +1,5 @@
 /**
- * Open Editor Tabs Bar for Monarch IDE.
+ * Open Editor Tabs Bar for FreshFood Rocks IDE.
  *
  * Displays open cloud files, untitled scratchpads, and singleton utility tabs with:
  * - Shared `<FileTypeIcon>` and O(1) file metadata lookup
@@ -16,7 +16,7 @@
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { OpenTab, CloudFile } from '../types/ide';
-import { X, Columns, Eye, Code, Copy, XCircle } from 'lucide-react';
+import { X, Plus, Columns, Eye, Code, Copy, XCircle } from 'lucide-react';
 import { fileSystemService } from '../services/FileSystemService';
 import { FileTypeIcon } from './FileTypeIcon';
 
@@ -25,8 +25,10 @@ interface TabsBarProps {
   activeTabId: string | null;
   files: CloudFile[];
   closeTabShortcut?: string;
+  newTabShortcut?: string;
   quickOpenShortcut?: string;
   onSelectTab: (fileId: string) => void;
+  onNewTab?: () => void;
   onCloseTab: (fileId: string, e?: React.MouseEvent) => void;
   onCloseAllTabs: () => void;
   onCloseOtherTabs: (fileId: string) => void;
@@ -45,8 +47,10 @@ export const TabsBar: React.FC<TabsBarProps> = ({
   activeTabId,
   files,
   closeTabShortcut = 'Alt+T C',
+  newTabShortcut = 'Alt+T N',
   quickOpenShortcut = 'Ctrl+P',
   onSelectTab,
+  onNewTab,
   onCloseTab,
   onCloseAllTabs,
   onCloseOtherTabs,
@@ -138,8 +142,21 @@ export const TabsBar: React.FC<TabsBarProps> = ({
 
   if (openTabs.length === 0) {
     return (
-      <div className="h-9 bg-slate-100 dark:bg-[#1e1e20] border-b border-slate-200 dark:border-zinc-800 flex items-center px-4 text-xs text-slate-500 dark:text-zinc-500 italic shrink-0">
-        No tabs open. Click a file in the sidebar or press {quickOpenShortcut} to open.
+      <div className="h-9 bg-slate-100 dark:bg-[#1e1e20] border-b border-slate-200 dark:border-zinc-800 flex items-center gap-2 px-3 text-xs text-slate-500 dark:text-zinc-500 shrink-0">
+        {onNewTab && (
+          <button
+            type="button"
+            onClick={onNewTab}
+            aria-label="New tab"
+            title={newTabShortcut ? `New tab (${newTabShortcut})` : 'New tab'}
+            className="h-7 w-7 flex items-center justify-center rounded-md text-slate-600 dark:text-zinc-300 hover:bg-blue-100 dark:hover:bg-blue-950/70 hover:text-blue-700 dark:hover:text-blue-300 transition shrink-0"
+          >
+            <Plus className="w-4 h-4" />
+          </button>
+        )}
+        <span className="italic truncate">
+          No tabs open. Click + or a file in the sidebar, or press {quickOpenShortcut} to open.
+        </span>
       </div>
     );
   }
@@ -276,6 +293,19 @@ export const TabsBar: React.FC<TabsBarProps> = ({
             </div>
           );
         })}
+
+        {/* Persistent + New Tab button immediately after the last tab (sticky when scrolling) */}
+        {onNewTab && (
+          <button
+            type="button"
+            onClick={onNewTab}
+            aria-label="New tab"
+            title={newTabShortcut ? `New tab (${newTabShortcut})` : 'New tab'}
+            className="sticky right-0 h-full px-2.5 flex items-center justify-center shrink-0 bg-slate-100 dark:bg-[#1b1b1e] text-slate-500 dark:text-zinc-400 hover:bg-blue-100/80 dark:hover:bg-blue-950/70 hover:text-blue-700 dark:hover:text-blue-300 border-r border-transparent transition-colors"
+          >
+            <Plus className="w-4 h-4" />
+          </button>
+        )}
       </div>
 
       {/* Right controls: Markdown preview toggles & close actions */}

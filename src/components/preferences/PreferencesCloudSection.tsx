@@ -1,7 +1,7 @@
 /**
  * Preferences Cloud Startup & Drives Section Component.
  * Configures direct startup drive loading mode, single-drive selection, and the
- * Clockie H2 "Monarch IDE" shortcut default pCloud folder (sanitized via `fileSystemService`).
+ * default startup / new-file folder (sanitized via `fileSystemService`).
  *
  * Official Documentation:
  * - React: https://react.dev/reference/react
@@ -67,7 +67,7 @@ export const PreferencesCloudSection: React.FC<PreferencesCloudSectionProps> = (
             Direct Startup Drive Loading
           </div>
           <div className="text-[11.5px] text-slate-500 dark:text-zinc-400 mt-0.5 leading-relaxed">
-            Choose which cloud drives to load when opening Monarch IDE directly. Sessions launched from
+            Choose which cloud drives to load when opening FreshFood Rocks IDE directly. Sessions launched from
             Clockie H2 always override this setting and load the scope selected in the extension.
           </div>
         </div>
@@ -216,18 +216,20 @@ export const PreferencesCloudSection: React.FC<PreferencesCloudSectionProps> = (
           </div>
         )}
 
-        {/* Clockie H2 "Monarch IDE" Shortcut Launch Default Folder */}
+        {/* Default Startup / New-File Folder (reuses monarchShortcutFolder JSON key for compatibility) */}
         <div className="border-t border-slate-200 dark:border-zinc-800/80 pt-4 space-y-2.5">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
             <div>
               <div className="text-xs font-semibold text-slate-900 dark:text-zinc-100 flex items-center gap-1.5">
                 <FolderOpen className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" aria-hidden="true" />
-                <span>&quot;Monarch IDE&quot; Shortcut Default pCloud Folder</span>
+                <span>Default Startup / New-File Folder</span>
               </div>
               <div className="text-[11.5px] text-slate-500 dark:text-zinc-400 mt-0.5 leading-relaxed">
-                When opened via the Clockie H2 <span className="font-mono">pcloud/Monarch IDE</span>{' '}
-                shortcut, the IDE starts a blank file immediately and navigates the Explorer to this
-                pCloud folder (falls back to drive root if not found or left blank).
+                When opening FreshFood Rocks IDE directly with a connected bridge (or via the Clockie H2{' '}
+                <span className="font-mono">FreshFood Rocks IDE</span> /{' '}
+                <span className="font-mono">Monarch IDE</span> shortcut), the IDE expands this folder in
+                the Explorer sidebar and pre-selects it when saving the new untitled file. Falls back to
+                drive root if not found or left blank.
               </div>
             </div>
           </div>
@@ -235,7 +237,9 @@ export const PreferencesCloudSection: React.FC<PreferencesCloudSectionProps> = (
           <div className="flex flex-wrap items-center gap-2">
             <div className="flex items-center flex-1 min-w-[220px] rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 overflow-hidden focus-within:ring-2 focus-within:ring-blue-500/50">
               <span className="px-2.5 py-1.5 bg-slate-100 dark:bg-zinc-900 border-r border-slate-200 dark:border-zinc-800 text-[11px] font-mono text-slate-500 dark:text-zinc-400 shrink-0">
-                pcloud:/
+                {settings.directStartupDriveMode === 'single' && settings.directStartupDrive
+                  ? `${settings.directStartupDrive}:/`
+                  : 'drive:/'}
               </span>
               <input
                 type="text"
@@ -253,7 +257,7 @@ export const PreferencesCloudSection: React.FC<PreferencesCloudSectionProps> = (
                   })
                 }
                 placeholder="tmp (leave empty for drive root)"
-                aria-label="Monarch IDE shortcut default pCloud folder"
+                aria-label="Default startup and new-file folder"
                 className="flex-1 px-2.5 py-1.5 bg-transparent text-xs font-mono text-slate-900 dark:text-white outline-none"
               />
             </div>

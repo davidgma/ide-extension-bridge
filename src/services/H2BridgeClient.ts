@@ -562,7 +562,7 @@ export class H2BridgeClient {
   private _sessionId: string | null = null;
   private _sessionInfo: H2ConnectRes | null = null;
   private _destroyed = false;
-  private _clientName = 'FreshFood Rocks - Monarch IDE';
+  private _clientName = 'FreshFood Rocks IDE';
   /** Deduplicates concurrent session recoveries if multiple parallel requests fail at once */
   private _recoveryPromise: Promise<H2ConnectRes> | null = null;
   private readonly pending = new Map<string, PendingRequestEntry>();
@@ -915,7 +915,7 @@ export class H2BridgeClient {
    * and replaces or clears it only once the handshake settles.
    */
   public async connect(
-    clientName = 'FreshFood Rocks - Monarch IDE',
+    clientName = 'FreshFood Rocks IDE',
     options: { previousSessionIdOverride?: string } = {}
   ): Promise<H2ConnectRes> {
     this._clientName = clientName;
