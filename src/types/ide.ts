@@ -1,9 +1,9 @@
 /**
- * Core TypeScript definitions for Monarch IDE & Clockie H2 Bridge Protocol v1.6 (H2_CLOUD_BRIDGE).
- * Zero-URL session binding via per-tab sessionStorage, strict v1.6 startup with prerender-safe
- * activation, MV3 session persistence, structured SESSION_EXPIRED recovery, real-time file/folder
- * observation, optimistic concurrency (revision / expectedRevision), lightweight stat, and binary
- * Base64 transfer with 32 MB payload guard.
+ * Core TypeScript definitions for FreshFood Rocks IDE & Clockie H2 Bridge Protocol v1.7 (H2_CLOUD_BRIDGE).
+ * Zero-URL session binding via per-tab sessionStorage, multi-version negotiation (v1.7+ baseline),
+ * full drive-root cold-launch metadata on launchedScope, prerender-safe activation, MV3 session
+ * persistence, structured SESSION_EXPIRED recovery, real-time file/folder observation, optimistic
+ * concurrency (revision / expectedRevision), lightweight stat, and binary Base64 transfer.
  *
  * Official Documentation:
  * - TypeScript Handbook: https://www.typescriptlang.org/docs/
@@ -39,9 +39,26 @@ export interface H2LaunchedScope {
   provider: CloudProvider;
   rootName: string;
   rootFolderId?: string;
+  /** Full drive-root path of the launched scope folder (no leading slash; "" at drive root) */
   rootPath?: string;
   launchedItemType: 'file' | 'folder' | 'workspace';
+  /** Scope-relative path for driveRoot: false ("" on folder) */
   primaryRelativePath?: string;
+  /** Full drive-root path of the launched file or folder (v1.7) */
+  driveRelativePath?: string;
+  /** Immediate parent folder of the launched item (no leading slash; "" at drive root) (v1.7) */
+  parentRelativePath?: string;
+  /** Populated when launchedItemType === "file" (may be "" on local) (v1.7) */
+  fileId?: string;
+  /** Populated when launchedItemType === "folder" (v1.7) */
+  folderId?: string;
+  /** Immediate parent folder ID when available (v1.7) */
+  parentFolderId?: string;
+  /** Display filename or folder name (v1.7) */
+  name?: string;
+  mimeType?: string;
+  sizeBytes?: number;
+  modifiedMs?: number;
 }
 
 export interface H2Capabilities {
@@ -52,6 +69,8 @@ export interface H2Capabilities {
   statFile?: boolean;
   observeFiles?: boolean;
   observeFolders?: boolean;
+  pushOpenTarget?: boolean;
+  launchedDrivePaths?: boolean;
   expectedRevision?: boolean;
   binaryBase64?: boolean;
   maxPayloadBytes?: number;
@@ -180,6 +199,7 @@ export interface OpenTab {
 export interface ExtensionHandshakeInfo {
   name: string;
   version: string;
+  supportedVersions?: string[];
   sessionId: string;
   sessionMode?: H2SessionMode;
   accessMode?: H2AccessMode;
@@ -243,6 +263,7 @@ export type H2MessageType =
   | 'H2_UNOBSERVE_RES'
   | 'H2_FILE_CHANGED_EVENT'
   | 'H2_FOLDER_CHANGED_EVENT'
+  | 'H2_OPEN_TARGET_EVENT'
   | 'H2_DISCONNECT_REQ'
   | 'H2_DISCONNECT_RES'
   | 'H2_SYSTEM_EVENT';
@@ -250,7 +271,7 @@ export type H2MessageType =
 export interface BridgeMessage {
   id: string;
   direction: 'incoming' | 'outgoing' | 'event';
-  /** Known v1.6 protocol message type, with autocomplete preserved alongside arbitrary strings */
+  /** Known v1.7 protocol message type, with autocomplete preserved alongside arbitrary strings */
   type: H2MessageType | (string & {});
   requestId?: string;
   sessionId?: string | null;

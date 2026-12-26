@@ -1,6 +1,6 @@
 # FreshFood Rocks IDE
 
-Browser-based IDE built with React, TypeScript, Vite, and Monaco Editor, featuring Clockie H2 Bridge Protocol v1.6 (`H2_CLOUD_BRIDGE`) integration for editing files across connected cloud and local drives.
+Browser-based IDE built with React, TypeScript, Vite, and Monaco Editor, featuring Clockie H2 Bridge Protocol v1.7 (`H2_CLOUD_BRIDGE`) integration for editing files across connected cloud and local drives.
 
 Deployed at: [https://ide.freshfood.rocks](https://ide.freshfood.rocks)
 

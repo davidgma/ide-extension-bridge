@@ -1,9 +1,10 @@
 /**
- * Encapsulated Clockie H2 + File Manager Bridge Transport Client (Protocol v1.6 / H2_CLOUD_BRIDGE).
+ * Encapsulated Clockie H2 + File Manager Bridge Transport Client (Protocol v1.7 / H2_CLOUD_BRIDGE).
  *
  * Implements:
  * - Zero-URL session binding (per-tab window.sessionStorage, never URL or localStorage)
- * - Strict v1.6 startup (H2_CONNECT_REQ/RES with protocolVersion: "1.6", supportedVersions: ["1.6"])
+ * - Multi-version negotiation (v1.7+ baseline: sends supportedVersions: ["1.7"], stores
+ *   reply.negotiatedVersion, and stamps it on every subsequent request for forward-compatible v1.8+ evolution)
  * - Safe sessionStorage handoff: preserves previousSessionId across transient PRERENDERING/TIMEOUT retries
  * - Post-destroy() guards preventing dangling timers or phantom window.postMessage dispatches
  * - Single-flight SESSION_EXPIRED auto-recovery in direct mode
@@ -11,7 +12,7 @@
  * - Text & Base64 binary transfers (readBinaryFile / saveBinaryFile) with resilient Base64 decoding
  * - Optimistic concurrency clash protection via normalized revision / expectedRevision
  * - Real-time file & folder observation (H2_OBSERVE_FILE / H2_OBSERVE_FOLDER / H2_UNOBSERVE)
- *   with live push listeners (H2_FILE_CHANGED_EVENT / H2_FOLDER_CHANGED_EVENT)
+ *   with live push listeners (H2_FILE_CHANGED_EVENT / H2_FOLDER_CHANGED_EVENT / H2_OPEN_TARGET_EVENT)
  *
  * Official Documentation:
  * - Window.postMessage: https://developer.mozilla.org/en-US/docs/Web/API/Window/postMessage
@@ -32,9 +33,10 @@ import {
 } from '../types/ide';
 
 export const H2_PROTOCOL = 'H2_CLOUD_BRIDGE' as const;
-export const H2_PROTOCOL_VERSION = '1.6' as const;
+export const H2_PROTOCOL_VERSION = '1.7' as const;
+export const H2_CLIENT_SUPPORTED_VERSIONS: readonly string[] = [H2_PROTOCOL_VERSION];
 export const H2_SESSION_STORAGE_KEY = 'h2_bridge_session_id' as const;
-/** Default v1.6 single-message binary/text payload limit (32 MB raw bytes) */
+/** Default v1.7 single-message binary/text payload limit (32 MB raw bytes) */
 export const H2_DEFAULT_MAX_PAYLOAD_BYTES = 33554432;
 
 /**
@@ -86,7 +88,8 @@ export function base64ToUint8(b64: string): Uint8Array {
 
 export interface H2BaseEnvelope {
   protocol: typeof H2_PROTOCOL;
-  protocolVersion: typeof H2_PROTOCOL_VERSION;
+  /** Negotiated protocol version (e.g. "1.7", forward-compatible with v1.8+) */
+  protocolVersion: string;
   sessionId?: string;
   /** Unique correlation ID (omitted on unsolicited push events) */
   requestId?: string;
@@ -96,6 +99,7 @@ export interface H2BaseEnvelope {
 export interface H2BridgeReadyMsg {
   protocol: typeof H2_PROTOCOL;
   protocolVersion: string;
+  supportedVersions?: string[];
   type: 'H2_BRIDGE_READY';
   source?: string;
   __h2FromExtension: true;
@@ -118,6 +122,7 @@ export interface H2ConnectRes extends H2BaseEnvelope {
   success: boolean;
   reasonCode: string | null;
   negotiatedVersion: string;
+  supportedVersions?: string[];
   sessionMode: H2SessionMode;
   provider: CloudProvider;
   rootName: string;
@@ -455,6 +460,8 @@ export interface H2OpenTargetEvent extends H2BaseEnvelope {
   provider: CloudProvider;
   driveRoot: boolean;
   relativePath: string;
+  /** Immediate parent folder path (no leading slash; "" at drive root) (v1.7) */
+  parentRelativePath?: string;
   fileId?: string;
   folderId?: string;
   parentFolderId?: string;
@@ -477,6 +484,7 @@ export interface H2DisconnectRes extends H2BaseEnvelope {
 }
 
 export interface H2BridgeErrorDetails {
+  supportedVersions?: string[];
   currentRevision?: string;
   exists?: boolean;
   modifiedMs?: number;
@@ -487,10 +495,11 @@ export interface H2BridgeErrorDetails {
 
 /**
  * Structured error thrown when Clockie H2 rejects a bridge request or when transport
- * preconditions fail (e.g. TIMEOUT, DESTROYED, CONFLICT, PAYLOAD_TOO_LARGE).
+ * preconditions fail (e.g. TIMEOUT, DESTROYED, UNSUPPORTED_VERSION, CONFLICT, PAYLOAD_TOO_LARGE).
  */
 export class H2BridgeError extends Error {
   public readonly reasonCode: string | null;
+  public readonly supportedVersions?: string[];
   public readonly currentRevision?: string;
   public readonly exists?: boolean;
   public readonly modifiedMs?: number;
@@ -506,6 +515,7 @@ export class H2BridgeError extends Error {
     super(message);
     this.name = 'H2BridgeError';
     this.reasonCode = reasonCode;
+    if (details.supportedVersions !== undefined) this.supportedVersions = details.supportedVersions;
     if (details.currentRevision !== undefined) this.currentRevision = details.currentRevision;
     if (details.exists !== undefined) this.exists = details.exists;
     if (details.modifiedMs !== undefined) this.modifiedMs = details.modifiedMs;
@@ -554,12 +564,14 @@ interface PendingRequestEntry {
 const TRANSIENT_CONNECT_REASONS = new Set(['PRERENDERING', 'TIMEOUT', 'DESTROYED']);
 
 /**
- * Encapsulated H2 Bridge Client for Protocol v1.6 (H2_CLOUD_BRIDGE).
- * Strictly binds session state to per-tab window.sessionStorage (never URL or localStorage).
+ * Encapsulated H2 Bridge Client for Protocol v1.7+ (H2_CLOUD_BRIDGE).
+ * Strictly binds session state to per-tab window.sessionStorage (never URL or localStorage)
+ * and negotiates protocolVersion dynamically via H2_CONNECT_RES.negotiatedVersion.
  */
 export class H2BridgeClient {
   public readonly storageKey: string;
   private _sessionId: string | null = null;
+  private _protocolVersion: string = H2_PROTOCOL_VERSION;
   private _sessionInfo: H2ConnectRes | null = null;
   private _destroyed = false;
   private _clientName = 'FreshFood Rocks IDE';
@@ -582,6 +594,11 @@ export class H2BridgeClient {
   /** Read-only view of the active bridge sessionId (null until H2_CONNECT_RES succeeds) */
   public get sessionId(): string | null {
     return this._sessionId;
+  }
+
+  /** Active negotiated protocolVersion stamped on every post-connect request */
+  public get protocolVersion(): string {
+    return this._protocolVersion;
   }
 
   /** Read-only view of the latest H2_CONNECT_RES handshake payload */
@@ -723,6 +740,9 @@ export class H2BridgeClient {
       this.hooks.onIncoming?.(msgType, d, roundtripMs);
 
       if (d.success === true) {
+        if (typeof d.negotiatedVersion === 'string' && d.negotiatedVersion) {
+          this._protocolVersion = d.negotiatedVersion;
+        }
         if (msgSessionId) {
           this._sessionId = msgSessionId;
           this.writeStoredSessionId(msgSessionId);
@@ -734,6 +754,9 @@ export class H2BridgeClient {
             typeof d.error === 'string' && d.error ? d.error : `${msgType} failed`,
             typeof d.reasonCode === 'string' ? d.reasonCode : null,
             {
+              supportedVersions: Array.isArray(d.supportedVersions)
+                ? d.supportedVersions.map(v => String(v))
+                : undefined,
               currentRevision:
                 typeof d.currentRevision === 'string' ? d.currentRevision : undefined,
               exists: typeof d.exists === 'boolean' ? d.exists : undefined,
@@ -769,13 +792,13 @@ export class H2BridgeClient {
 
     const envelope: H2BaseEnvelope & Record<string, unknown> = {
       protocol: H2_PROTOCOL,
-      protocolVersion: H2_PROTOCOL_VERSION,
+      protocolVersion: this._protocolVersion,
       requestId,
       type,
       ...payload,
     };
 
-    // Omit sessionId on H2_CONNECT_REQ per v1.6 spec; include on all subsequent requests
+    // Omit sessionId on H2_CONNECT_REQ per v1.7 spec; include on all subsequent requests
     if (this._sessionId && type !== 'H2_CONNECT_REQ') {
       envelope.sessionId = this._sessionId;
     }
@@ -848,6 +871,7 @@ export class H2BridgeClient {
     const expiredSessionId = this._sessionId || this.readStoredSessionId();
     this.clearStoredSessionId();
     this._sessionId = null;
+    this._protocolVersion = H2_PROTOCOL_VERSION;
 
     const recovery = this.connect(this._clientName, {
       previousSessionIdOverride: expiredSessionId || undefined,
@@ -874,7 +898,7 @@ export class H2BridgeClient {
 
   /**
    * Sends a request and automatically performs a single-flight reconnect + one-shot retry
-   * when Clockie H2 returns reasonCode: "SESSION_EXPIRED" in direct mode (v1.6).
+   * when Clockie H2 returns reasonCode: "SESSION_EXPIRED" in direct mode (v1.7).
    */
   public async request<T>(
     type: string,
@@ -910,7 +934,7 @@ export class H2BridgeClient {
   }
 
   /**
-   * Type 1a/1b: Unified v1.6 connection request (clean URL, per-tab sessionStorage).
+   * Type 1a/1b: Unified v1.7+ connection request (clean URL, per-tab sessionStorage, multi-version negotiation).
    * Preserves previousSessionId in sessionStorage if connect fails transiently (e.g. PRERENDERING/TIMEOUT),
    * and replaces or clears it only once the handshake settles.
    */
@@ -919,6 +943,7 @@ export class H2BridgeClient {
     options: { previousSessionIdOverride?: string } = {}
   ): Promise<H2ConnectRes> {
     this._clientName = clientName;
+    this._protocolVersion = H2_PROTOCOL_VERSION;
     const previousSessionId = options.previousSessionIdOverride ?? this.readStoredSessionId();
 
     try {
@@ -927,13 +952,16 @@ export class H2BridgeClient {
         {
           clientName,
           previousSessionId: previousSessionId || undefined,
-          supportedVersions: [H2_PROTOCOL_VERSION],
+          supportedVersions: [...H2_CLIENT_SUPPORTED_VERSIONS],
         },
         15000
       );
       this._sessionInfo = res;
       if (res.success && res.sessionId) {
         this._sessionId = res.sessionId;
+        if (res.negotiatedVersion) {
+          this._protocolVersion = String(res.negotiatedVersion);
+        }
         this.writeStoredSessionId(res.sessionId);
       } else if (!res.reasonCode || !TRANSIENT_CONNECT_REASONS.has(res.reasonCode)) {
         this.clearStoredSessionId();

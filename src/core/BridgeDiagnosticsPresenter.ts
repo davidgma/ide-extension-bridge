@@ -76,10 +76,11 @@ export class BridgeDiagnosticsPresenter {
     );
   }
 
-  /** Returns true for real-time watch registration and unsolicited push change events */
+  /** Returns true for real-time watch registration and unsolicited push events */
   public isPushMessage(msg: BridgeMessage): boolean {
     return (
       msg.type.includes('CHANGED_EVENT') ||
+      msg.type.includes('OPEN_TARGET_EVENT') ||
       msg.type.includes('OBSERVE') ||
       msg.type.includes('UNOBSERVE')
     );
@@ -191,7 +192,7 @@ export class BridgeDiagnosticsPresenter {
     }
   }
 
-  /** Formats structured v1.6 capabilities for ExtensionBridgeStatusPage */
+  /** Formats structured v1.7 capabilities for ExtensionBridgeStatusPage */
   public formatStandardCapabilityBadges(
     capabilities?: ExtensionHandshakeInfo['capabilities']
   ): CapabilityBadgeView[] {
@@ -273,7 +274,7 @@ export class BridgeDiagnosticsPresenter {
     const debugReport = {
       timestamp: new Date().toISOString(),
       protocol: 'H2_CLOUD_BRIDGE',
-      protocolVersion: H2_PROTOCOL_VERSION,
+      protocolVersion: params.handshakeInfo?.version || H2_PROTOCOL_VERSION,
       storageKey: H2_SESSION_STORAGE_KEY,
       sessionId: params.sessionId,
       extensionStatus: params.extensionStatus,

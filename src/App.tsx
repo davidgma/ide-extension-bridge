@@ -238,8 +238,78 @@ export default function App() {
     []
   );
 
-  // Reveal a file's parent folder (and all sibling files/folders) in the Explorer sidebar,
-  // lazily listing the folder via H2_LIST_FOLDER_REQ if it wasn't loaded by the initial maxDepth: 2 tree.
+  // Reveal a drive-root folder (and its immediate children) in the Explorer sidebar,
+  // lazily listing it via H2_LIST_FOLDER_REQ if it wasn't loaded by the initial maxDepth: 2 tree.
+  const revealFolderInExplorer = useCallback(
+    async (params: { provider: CloudProvider; folderPath: string; folderId?: string }) => {
+      const { provider, folderId } = params;
+      if (!provider || provider === 'all') return;
+
+      const cleanFolderPath = fileSystemService.normalizeRelativePath(params.folderPath || '');
+      if (!cleanFolderPath) {
+        setSelectedFolder({ provider, path: '', folderId: undefined });
+        return;
+      }
+
+      const existingDir = filesRef.current.find(
+        item =>
+          item.isDirectory &&
+          item.path === cleanFolderPath &&
+          (!item.cloudProvider || item.cloudProvider === provider)
+      );
+
+      if (existingDir && existingDir.childrenLoaded !== false) {
+        setSelectedFolder({
+          provider,
+          path: cleanFolderPath,
+          folderId: existingDir.folderId ?? folderId,
+        });
+        setNavigateToFolderSignal({
+          provider,
+          path: cleanFolderPath,
+          expand: true,
+          nonce: Date.now() + Math.random(),
+        });
+        return;
+      }
+
+      // Ensure intermediate ancestor folders exist (unloaded so Sidebar lazily fetches their siblings)
+      commitFiles(prev =>
+        workspaceFileController.ensureFolderNodes(prev, cleanFolderPath, provider, true, false)
+      );
+
+      await openFolderTargetRef.current?.({
+        provider,
+        driveRoot: true,
+        basePath: cleanFolderPath,
+        baseFolderId: folderId || undefined,
+        maxDepth: 1,
+        silentError: true,
+      });
+
+      const resolvedDir = filesRef.current.find(
+        item =>
+          item.isDirectory &&
+          item.path === cleanFolderPath &&
+          (!item.cloudProvider || item.cloudProvider === provider)
+      );
+
+      setSelectedFolder({
+        provider,
+        path: cleanFolderPath,
+        folderId: resolvedDir?.folderId ?? folderId,
+      });
+      setNavigateToFolderSignal({
+        provider,
+        path: cleanFolderPath,
+        expand: true,
+        nonce: Date.now() + Math.random(),
+      });
+    },
+    [commitFiles]
+  );
+
+  // Reveal a file's parent folder (and all sibling files/folders) in the Explorer sidebar.
   const revealFileParentInExplorer = useCallback(
     async (params: {
       provider: CloudProvider;
@@ -265,87 +335,30 @@ export default function App() {
           : undefined);
 
       const resolvedParentPath = fileSystemService.normalizeRelativePath(
-        matchedFile?.parentRelativePath || params.parentPath || fileSystemService.getParentPath(cleanFilePath)
+        params.parentPath || matchedFile?.parentRelativePath || fileSystemService.getParentPath(cleanFilePath)
       );
-      const resolvedParentId = matchedFile?.parentId || parentFolderId || undefined;
+      const resolvedParentId = parentFolderId || matchedFile?.parentId || undefined;
 
-      if (!resolvedParentPath) {
-        if (matchedFile?.hiddenFromExplorer) {
-          commitFiles(prev =>
-            prev.map(f => (f.id === matchedFile.id ? { ...f, hiddenFromExplorer: false } : f))
-          );
-        }
-        setSelectedFolder({ provider, path: '', folderId: undefined });
-        return;
-      }
-
-      const existingDir = filesRef.current.find(
-        item =>
-          item.isDirectory &&
-          item.path === resolvedParentPath &&
-          (!item.cloudProvider || item.cloudProvider === provider)
-      );
-
-      if (existingDir && existingDir.childrenLoaded !== false) {
-        if (matchedFile?.hiddenFromExplorer) {
-          commitFiles(prev =>
-            prev.map(f => (f.id === matchedFile.id ? { ...f, hiddenFromExplorer: false } : f))
-          );
-        }
-        setSelectedFolder({
-          provider,
-          path: resolvedParentPath,
-          folderId: existingDir.folderId ?? resolvedParentId,
-        });
-        setNavigateToFolderSignal({
-          provider,
-          path: resolvedParentPath,
-          expand: true,
-          nonce: Date.now() + Math.random(),
-        });
-        return;
-      }
-
-      // Ensure intermediate ancestor folders exist (unloaded so Sidebar lazily fetches their siblings)
-      commitFiles(prev =>
-        workspaceFileController.ensureFolderNodes(prev, resolvedParentPath, provider, true, false)
-      );
-
-      await openFolderTargetRef.current?.({
+      await revealFolderInExplorer({
         provider,
-        driveRoot: true,
-        basePath: resolvedParentPath,
-        baseFolderId: resolvedParentId,
-        maxDepth: 1,
-        silentError: true,
+        folderPath: resolvedParentPath,
+        folderId: resolvedParentId,
       });
 
-      const resolvedDir = filesRef.current.find(
-        item =>
-          item.isDirectory &&
-          item.path === resolvedParentPath &&
-          (!item.cloudProvider || item.cloudProvider === provider)
-      );
-
-      if (matchedFile?.hiddenFromExplorer) {
+      const latestMatched =
+        (matchedFile ? filesRef.current.find(f => f.id === matchedFile.id) : undefined) ||
+        (fileId
+          ? filesRef.current.find(
+              f => !f.isDirectory && f.cloudProvider === provider && f.cloudFileId === fileId
+            )
+          : undefined);
+      if (latestMatched?.hiddenFromExplorer) {
         commitFiles(prev =>
-          prev.map(f => (f.id === matchedFile.id ? { ...f, hiddenFromExplorer: false } : f))
+          prev.map(f => (f.id === latestMatched.id ? { ...f, hiddenFromExplorer: false } : f))
         );
       }
-
-      setSelectedFolder({
-        provider,
-        path: resolvedParentPath,
-        folderId: resolvedDir?.folderId ?? resolvedParentId,
-      });
-      setNavigateToFolderSignal({
-        provider,
-        path: resolvedParentPath,
-        expand: true,
-        nonce: Date.now() + Math.random(),
-      });
     },
-    [commitFiles]
+    [commitFiles, revealFolderInExplorer]
   );
 
   // Leak-free status toast helper: clears any pending timer on re-notify and unmount
@@ -426,7 +439,7 @@ export default function App() {
     [updateSettings]
   );
 
-  // Clockie H2 Bridge Protocol v1.6 (H2_CLOUD_BRIDGE) hook
+  // Clockie H2 Bridge Protocol v1.7+ (H2_CLOUD_BRIDGE) hook
   const {
     sessionId,
     extensionStatus,
@@ -612,6 +625,9 @@ export default function App() {
       if (treeMeta?.revealFileContext) {
         pendingShortcutTargetRef.current = null;
         void revealFileParentInExplorer(treeMeta.revealFileContext);
+      } else if (treeMeta?.revealFolderContext) {
+        pendingShortcutTargetRef.current = null;
+        void revealFolderInExplorer(treeMeta.revealFolderContext);
       } else if (shortcutTarget && !matchesShortcutProvider) {
         // Default save folder targets another drive than the single loaded drive; keep Save As target intact
         pendingShortcutTargetRef.current = null;
@@ -778,9 +794,33 @@ export default function App() {
     },
 
     onFolderChildrenLoaded: (basePath, provider, childrenItems) => {
-      commitFiles(prev =>
-        workspaceFileController.mergeFolderChildren(prev, basePath, provider, childrenItems)
+      const nextFiles = workspaceFileController.mergeFolderChildren(
+        filesRef.current,
+        basePath,
+        provider,
+        childrenItems
       );
+      filesRef.current = nextFiles;
+      setFiles(nextFiles);
+
+      // Keep openTabs path/title synced if a lazily loaded folder relinked an open file record
+      const filesById = new Map(nextFiles.map(f => [f.id, f]));
+      const hasTabDrift = openTabsRef.current.some(t => {
+        if (t.kind && t.kind !== 'file') return false;
+        const matched = filesById.get(t.fileId);
+        return Boolean(matched && (matched.path !== t.path || matched.name !== t.title));
+      });
+      if (hasTabDrift) {
+        commitOpenTabs(prev =>
+          prev.map(t => {
+            if (t.kind && t.kind !== 'file') return t;
+            const matched = filesById.get(t.fileId);
+            return matched && (matched.path !== t.path || matched.name !== t.title)
+              ? { ...t, path: matched.path, title: matched.name }
+              : t;
+          })
+        );
+      }
     },
 
     onFolderChildrenLoadError: (basePath, error, provider) => {
@@ -1070,21 +1110,24 @@ export default function App() {
         setFiles(nextFiles);
 
         const wasAlreadyOpen = openTabsRef.current.some(t => t.fileId === targetFile.id);
-        if (!wasAlreadyOpen) {
-          commitOpenTabs(prev =>
-            prev.some(t => t.fileId === targetFile.id)
-              ? prev
-              : [
-                  ...prev,
-                  {
-                    fileId: targetFile.id,
-                    path: targetFile.path,
-                    title: targetFile.name,
-                    previewMode: 'split',
-                  },
-                ]
-          );
-        }
+        commitOpenTabs(prev => {
+          if (prev.some(t => t.fileId === targetFile.id)) {
+            return prev.map(t =>
+              t.fileId === targetFile.id && (t.path !== targetFile.path || t.title !== targetFile.name)
+                ? { ...t, path: targetFile.path, title: targetFile.name }
+                : t
+            );
+          }
+          return [
+            ...prev,
+            {
+              fileId: targetFile.id,
+              path: targetFile.path,
+              title: targetFile.name,
+              previewMode: 'split',
+            },
+          ];
+        });
 
         commitActiveTabId(targetFile.id);
         setEditorFocusSignal({ fileId: targetFile.id, nonce: Date.now() + Math.random() });
@@ -1111,7 +1154,10 @@ export default function App() {
         const cleanFilePath = fileSystemService.normalizeRelativePath(
           event.relativePath || targetFile.path || ''
         );
-        const targetParentPath = fileSystemService.getParentPath(cleanFilePath);
+        const targetParentPath =
+          event.parentRelativePath !== undefined
+            ? fileSystemService.normalizeRelativePath(event.parentRelativePath)
+            : fileSystemService.getParentPath(cleanFilePath);
         const targetParentId = event.parentFolderId || targetFile.parentId || undefined;
         const targetFileId = targetFile.cloudFileId || (event.fileId || undefined);
 

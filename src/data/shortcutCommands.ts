@@ -376,7 +376,7 @@ export const IDE_SHORTCUT_COMMANDS: readonly ShortcutCommandDefinition[] = [
     id: 'help.bridgeDocs',
     category: 'Help',
     label: 'Bridge Documentation',
-    description: 'Open Clockie H2 Bridge Protocol v1.6 documentation reference',
+    description: 'Open Clockie H2 Bridge Protocol v1.7 documentation reference',
     defaultShortcut: '',
   },
   {

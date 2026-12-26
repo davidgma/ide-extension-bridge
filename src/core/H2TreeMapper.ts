@@ -1,7 +1,7 @@
 /**
  * Encapsulated Clockie H2 Protocol-to-IDE Domain Mapper.
- * Centralizes all conversions between H2_CLOUD_BRIDGE v1.6 payloads (workspace trees,
- * folder listings, single-file launches, and file reads) and Monarch IDE CloudFile records,
+ * Centralizes all conversions between H2_CLOUD_BRIDGE v1.7 payloads (workspace trees,
+ * folder listings, single-file launches, and file reads) and FreshFood Rocks IDE CloudFile records,
  * plus deduplication and payload byte-size estimation.
  *
  * Official Documentation:
@@ -9,7 +9,7 @@
  * - MDN Blob API (UTF-8 byte length): https://developer.mozilla.org/en-US/docs/Web/API/Blob/size
  */
 
-import { CloudFile, CloudProvider, H2DriveStatus } from '../types/ide';
+import { CloudFile, CloudProvider, H2DriveStatus, H2LaunchedScope } from '../types/ide';
 import {
   H2DriveTreeBucket,
   H2FileMetadata,
@@ -147,21 +147,36 @@ export class H2TreeMapper {
   }
 
   /**
-   * Synthesizes a minimal CloudFile record when Clockie H2 launches on a single file
-   * that was not explicitly listed in the initial tree response, ensuring binary flags
-   * and normalized relative paths remain consistent with mapped tree entries.
+   * Synthesizes a CloudFile record when Clockie H2 launches on a single file that sits deeper
+   * than the initial tree maxDepth or was not explicitly listed in the tree response.
+   * Uses authoritative v1.7 launchedScope metadata (fileId, parentFolderId, parentRelativePath,
+   * mimeType, sizeBytes, modifiedMs) when available so IDs match subsequent H2_LIST_FOLDER_RES merges.
    */
   public synthesizeLaunchedSingleFile(
     provider: CloudProvider,
     primaryRelativePath: string,
-    driveRootFlag: boolean
+    driveRootFlag: boolean,
+    scope?: Partial<H2LaunchedScope> | null
   ): CloudFile {
     const cleanRel = this.fs.normalizeRelativePath(primaryRelativePath);
-    const filename = this.fs.getBaseName(cleanRel) || cleanRel;
-    const parentRelativePath = this.fs.getParentPath(cleanRel);
+    const filename = scope?.name?.trim() || this.fs.getBaseName(cleanRel) || cleanRel;
+    const parentRelativePath =
+      scope?.parentRelativePath !== undefined
+        ? this.fs.normalizeRelativePath(scope.parentRelativePath)
+        : this.fs.getParentPath(cleanRel);
+    const cleanFileId =
+      typeof scope?.fileId === 'string' && scope.fileId.trim() ? scope.fileId.trim() : undefined;
+    const cleanParentId =
+      typeof scope?.parentFolderId === 'string' && scope.parentFolderId.trim()
+        ? scope.parentFolderId.trim()
+        : undefined;
+    const resolvedMime = scope?.mimeType || this.fs.inferMimeType(filename);
+    const isBin = this.fs.shouldRequestBase64({ name: filename, mimeType: resolvedMime });
 
     return {
-      id: `h2-${provider}-${cleanRel}`,
+      id: cleanFileId ? `${provider}:${cleanFileId}` : `h2-${provider}-${cleanRel}`,
+      cloudFileId: cleanFileId,
+      parentId: cleanParentId,
       name: filename,
       path: cleanRel,
       parentRelativePath,
@@ -171,8 +186,11 @@ export class H2TreeMapper {
       driveRoot: driveRootFlag,
       isDirectory: false,
       cloudProvider: provider,
-      mimeType: this.fs.inferMimeType(filename),
-      isBinary: this.fs.isKnownBinaryExtension(filename),
+      mimeType: resolvedMime,
+      size: scope?.sizeBytes,
+      modifiedMs: scope?.modifiedMs,
+      lastModified: scope?.modifiedMs ? new Date(scope.modifiedMs).toLocaleTimeString() : undefined,
+      isBinary: isBin,
       isDirty: false,
     };
   }

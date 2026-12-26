@@ -1,5 +1,5 @@
 /**
- * Slim React adapter hook for the Clockie H2 Bridge Protocol v1.6 (H2_CLOUD_BRIDGE).
+ * Slim React adapter hook for the Clockie H2 Bridge Protocol v1.7+ (H2_CLOUD_BRIDGE).
  *
  * All stateful session coordination, race-safe connection guards, unified save tracking,
  * observation management, payload mapping, and browser lifecycle handling live in

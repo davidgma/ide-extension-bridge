@@ -1,5 +1,5 @@
 /**
- * Clockie H2 Cloud Bridge Protocol v1.6 Reference Specification & Capability Descriptors.
+ * Clockie H2 Cloud Bridge Protocol v1.7 Reference Specification & Capability Descriptors.
  *
  * Single source of truth shared by ExtensionBridgeStatusPage and ShortcutsModal
  * (Help -> Bridge Documentation) so protocol documentation never drifts out of sync.
@@ -28,7 +28,7 @@ export interface BridgeProtocolHighlight {
   description: string;
 }
 
-/** Ordered list of v1.6 bridge capabilities rendered in the Extension Bridge Status view */
+/** Ordered list of v1.7 bridge capabilities rendered in the Extension Bridge Status view */
 export const BRIDGE_CAPABILITY_DESCRIPTORS: ReadonlyArray<BridgeCapabilityDescriptor> = [
   { key: 'lazyTree', label: 'Lazy Tree' },
   { key: 'lazyRead', label: 'Lazy Read' },
@@ -36,6 +36,8 @@ export const BRIDGE_CAPABILITY_DESCRIPTORS: ReadonlyArray<BridgeCapabilityDescri
   { key: 'workspaceTreeDepth', label: 'Tree Depth' },
   { key: 'multiDrive', label: 'Multi-Drive' },
   { key: 'driveRootSwitch', label: 'Drive Root Switch' },
+  { key: 'launchedDrivePaths', label: 'Launched Drive Paths' },
+  { key: 'pushOpenTarget', label: 'Push Open Target' },
   { key: 'statFile', label: 'Stat File' },
   { key: 'observeFiles', label: 'Observe Files' },
   { key: 'observeFolders', label: 'Observe Folders' },
@@ -54,19 +56,19 @@ export const BRIDGE_CAPABILITY_DESCRIPTORS: ReadonlyArray<BridgeCapabilityDescri
   { key: 'trashByDefault', label: 'Trash by Default' },
 ];
 
-/** Detailed H2_CLOUD_BRIDGE v1.6 message specification catalog */
+/** Detailed H2_CLOUD_BRIDGE v1.7 message specification catalog */
 export const BRIDGE_PROTOCOL_MESSAGES: ReadonlyArray<BridgeProtocolMessageSpec> = [
   {
     type: 'Type 0: H2_BRIDGE_READY',
     direction: 'Extension -> Web App',
     description:
-      'Emitted at document_start & DOMContentLoaded when bridge listeners are ready (deferred while document.prerendering === true).',
+      'Emitted at document_start & DOMContentLoaded with supportedVersions when bridge listeners are ready (deferred while document.prerendering === true).',
   },
   {
     type: 'Type 1a/1b: H2_CONNECT_REQ / H2_CONNECT_RES',
-    direction: 'Strict v1.6 Startup',
+    direction: 'v1.7+ Negotiation',
     description:
-      'Connects with protocolVersion: "1.6", supportedVersions: ["1.6"], and previousSessionId from sessionStorage; persists sessions in chrome.storage.session across MV3 SW restarts and tab swaps.',
+      'Negotiates protocolVersion via supportedVersions: ["1.7"] -> negotiatedVersion, returns full drive-root launchedScope metadata (driveRelativePath, parentRelativePath, fileId/folderId), and persists sessions across MV3 SW restarts and tab swaps.',
   },
   {
     type: 'Type 2a: H2_WORKSPACE_TREE_REQ / H2_WORKSPACE_TREE',
@@ -158,7 +160,7 @@ export const BRIDGE_PROTOCOL_MESSAGES: ReadonlyArray<BridgeProtocolMessageSpec> 
     type: 'Type 17: H2_OPEN_TARGET_EVENT',
     direction: 'Unsolicited Push',
     description:
-      'Opens a file in a new or existing editor tab (or focuses a folder in Explorer) inside an already-open IDE session without reloading the page.',
+      'Opens a file (with full drive-root relativePath and parentRelativePath) in a new or existing editor tab, or focuses a folder in Explorer, inside an already-open IDE session without reloading the page.',
   },
 ];
 
@@ -167,12 +169,12 @@ export const BRIDGE_PROTOCOL_DOC_HIGHLIGHTS: ReadonlyArray<BridgeProtocolHighlig
   {
     title: 'H2_BRIDGE_READY',
     description:
-      'Emitted at document_start & DOMContentLoaded when extension listeners attach (deferred automatically while Chrome prerenders a tab).',
+      'Emitted at document_start & DOMContentLoaded with supportedVersions when extension listeners attach (deferred automatically while Chrome prerenders a tab).',
   },
   {
     title: 'H2_CONNECT_REQ / H2_CONNECT_RES',
     description:
-      'Strict v1.6 startup with MV3 session persistence, tab-swap survival, structured SESSION_EXPIRED direct-mode auto-recovery, and full capabilities metadata.',
+      'v1.7+ multi-version negotiation with full drive-root launchedScope metadata, MV3 session persistence, tab-swap survival, structured SESSION_EXPIRED direct-mode auto-recovery, and capabilities.',
   },
   {
     title: 'H2_WORKSPACE_TREE_REQ / H2_LIST_FOLDER_REQ',

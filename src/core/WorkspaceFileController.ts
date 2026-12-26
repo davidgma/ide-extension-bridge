@@ -1296,10 +1296,21 @@ export class WorkspaceFileController {
           f.path === cleanPath
       );
 
+    const resolvedParentPath =
+      event.parentRelativePath !== undefined
+        ? this.fs.normalizeRelativePath(event.parentRelativePath)
+        : this.fs.getParentPath(cleanPath);
+
     if (existing) {
+      const shouldUpgradeToDrivePath =
+        Boolean(cleanPath) &&
+        event.driveRoot !== false &&
+        (!existing.driveRoot || existing.path !== cleanPath);
       const needsMetadataEnrich =
+        shouldUpgradeToDrivePath ||
         (Boolean(cleanFileId) && !existing.cloudFileId) ||
-        (Boolean(event.parentFolderId) && !existing.parentId);
+        (Boolean(event.parentFolderId) && !existing.parentId) ||
+        (Boolean(resolvedParentPath) && existing.parentRelativePath !== resolvedParentPath);
 
       if (!needsMetadataEnrich) {
         return { nextFiles: [...prevFiles], targetFile: existing, isNew: false };
@@ -1307,6 +1318,9 @@ export class WorkspaceFileController {
 
       const enriched: CloudFile = {
         ...existing,
+        path: shouldUpgradeToDrivePath ? cleanPath : existing.path,
+        driveRoot: shouldUpgradeToDrivePath ? true : existing.driveRoot,
+        parentRelativePath: resolvedParentPath || existing.parentRelativePath,
         cloudFileId: existing.cloudFileId || cleanFileId,
         parentId: existing.parentId || event.parentFolderId || undefined,
       };
@@ -1319,7 +1333,6 @@ export class WorkspaceFileController {
 
     const belongsToCurrentExplorer =
       !selectedDrive || selectedDrive === 'all' || event.provider === selectedDrive;
-    const parentPath = this.fs.getParentPath(cleanPath);
     const resolvedName = event.name?.trim() || this.fs.getBaseName(cleanPath) || cleanPath;
     const resolvedMime = event.mimeType || this.fs.inferMimeType(resolvedName);
     const isBin = this.fs.shouldRequestBase64({
@@ -1333,7 +1346,7 @@ export class WorkspaceFileController {
         : `h2-${event.provider}-${cleanPath}`,
       cloudFileId: cleanFileId,
       parentId: event.parentFolderId || undefined,
-      parentRelativePath: parentPath,
+      parentRelativePath: resolvedParentPath,
       name: resolvedName,
       path: cleanPath,
       content: '',
