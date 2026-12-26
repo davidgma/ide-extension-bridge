@@ -276,7 +276,11 @@ export class WorkspaceFileController {
         externalVersion: prevMatch.externalVersion,
         externalChange: prevMatch.externalChange,
         binaryUrl: keepExistingContent ? prevMatch.binaryUrl : item.binaryUrl,
-        isBinary: prevMatch.isBinary ?? item.isBinary,
+        contentType: keepExistingContent
+          ? (prevMatch.contentType ?? item.contentType)
+          : item.contentType,
+        encoding: keepExistingContent ? (prevMatch.encoding ?? item.encoding) : item.encoding,
+        isBinary: keepExistingContent ? (prevMatch.isBinary ?? item.isBinary) : item.isBinary,
       };
 
       if (primaryFile && item.id === primaryFile.id) {
@@ -359,7 +363,11 @@ export class WorkspaceFileController {
           externalVersion: prevItem.externalVersion,
           externalChange: prevItem.externalChange,
           binaryUrl: keepExistingContent ? prevItem.binaryUrl : child.binaryUrl,
-          isBinary: prevItem.isBinary ?? child.isBinary,
+          contentType: keepExistingContent
+            ? (prevItem.contentType ?? child.contentType)
+            : child.contentType,
+          encoding: keepExistingContent ? (prevItem.encoding ?? child.encoding) : child.encoding,
+          isBinary: keepExistingContent ? (prevItem.isBinary ?? child.isBinary) : child.isBinary,
           size: child.size ?? prevItem.size,
           modifiedMs: child.modifiedMs ?? prevItem.modifiedMs,
         });

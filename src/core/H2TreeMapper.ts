@@ -97,10 +97,12 @@ export class H2TreeMapper {
       if (seenKeys.has(key)) return;
       seenKeys.add(key);
 
+      const resolvedMime = file.mimeType || this.fs.inferMimeType(file.name);
+      const isKnownBinary = this.fs.isKnownBinaryExtension(file.name);
+      const isKnownText = !isKnownBinary && this.fs.isKnownTextFile(file.name, resolvedMime);
       const isBin =
-        file.contentType === 'binary' ||
-        file.encoding === 'base64' ||
-        this.fs.isKnownBinaryExtension(file.name);
+        isKnownBinary ||
+        (!isKnownText && (file.contentType === 'binary' || file.encoding === 'base64'));
 
       fileItems.push({
         id: file.fileId ? `${provider}:${String(file.fileId)}` : `h2-${provider}-${file.relativePath}`,
@@ -115,9 +117,9 @@ export class H2TreeMapper {
         driveRoot: effectiveDriveRoot,
         isDirectory: false,
         cloudProvider: provider,
-        mimeType: file.mimeType || this.fs.inferMimeType(file.name),
-        contentType: file.contentType,
-        encoding: file.encoding,
+        mimeType: resolvedMime,
+        contentType: isKnownText ? 'text' : file.contentType,
+        encoding: isKnownText ? 'utf-8' : file.encoding,
         revision: file.revision,
         size: file.sizeBytes,
         modifiedMs: file.modifiedMs,

@@ -75,6 +75,49 @@ export class FileSystemService {
     'class', 'pyc', 'o', 'woff', 'woff2', 'ttf', 'otf', 'eot', 'db', 'sqlite', 'sqlite3',
   ]);
 
+  private readonly knownTextExtensions: ReadonlySet<string> = new Set([
+    'txt', 'text', 'log', 'csv', 'tsv', 'rst', 'adoc', 'tex', 'bib', 'cfg',
+    'editorconfig', 'gitattributes', 'htaccess', 'npmrc', 'nvmrc', 'fish',
+    'ksh', 'csh', 'awk', 'sed', 'pl', 'pm', 'scala', 'dart', 'ex', 'exs',
+    'erl', 'hs', 'clj', 'zig', 'nim', 'astro', 'jsonl', 'ndjson', 'plist',
+    'lock', 'diff', 'patch', 'env',
+  ]);
+
+  private readonly knownTextApplicationMimes: ReadonlySet<string> = new Set([
+    'application/json',
+    'application/ld+json',
+    'application/x-ndjson',
+    'application/javascript',
+    'application/x-javascript',
+    'application/ecmascript',
+    'application/typescript',
+    'application/x-typescript',
+    'application/xml',
+    'application/xhtml+xml',
+    'application/sql',
+    'application/x-sql',
+    'application/x-sh',
+    'application/x-shellscript',
+    'application/x-bash',
+    'application/x-zsh',
+    'application/x-csh',
+    'application/x-python',
+    'application/x-python-code',
+    'application/x-ruby',
+    'application/x-perl',
+    'application/x-php',
+    'application/x-httpd-php',
+    'application/x-yaml',
+    'application/yaml',
+    'application/toml',
+    'application/graphql',
+    'application/x-powershell',
+    'application/x-bat',
+    'application/x-ini',
+    'application/x-wine-extension-ini',
+    'application/csv',
+  ]);
+
   /**
    * Normalizes a relative workspace/cloud path by converting backslashes to forward slashes,
    * collapsing repeated slashes, removing leading/trailing slashes, and discarding "." / ".." segments.
@@ -391,6 +434,37 @@ export class FileSystemService {
 
   public isKnownBinaryExtension(filename: string): boolean {
     return this.knownBinaryExtensions.has(this.getFileExtension(filename));
+  }
+
+  /**
+   * Returns true for known text/source/script filenames or text-based MIME types
+   * (including application/x-shellscript, application/json, application/xml, +json, +xml)
+   * so directory-listing heuristics never misclassify code/scripts as binary/base64.
+   */
+  public isKnownTextFile(filename: string, mimeType?: string): boolean {
+    if (this.isKnownBinaryExtension(filename)) {
+      return false;
+    }
+
+    const cleanMime = (mimeType || '').split(';')[0].trim().toLowerCase();
+    if (cleanMime) {
+      if (
+        cleanMime.startsWith('text/') ||
+        cleanMime === 'image/svg+xml' ||
+        cleanMime.endsWith('+json') ||
+        cleanMime.endsWith('+xml') ||
+        this.knownTextApplicationMimes.has(cleanMime)
+      ) {
+        return true;
+      }
+    }
+
+    const ext = this.getFileExtension(filename);
+    if (ext && this.knownTextExtensions.has(ext)) {
+      return true;
+    }
+
+    return this.getMonacoLanguage(filename) !== 'plaintext';
   }
 
   /**
