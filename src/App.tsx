@@ -238,6 +238,116 @@ export default function App() {
     []
   );
 
+  // Reveal a file's parent folder (and all sibling files/folders) in the Explorer sidebar,
+  // lazily listing the folder via H2_LIST_FOLDER_REQ if it wasn't loaded by the initial maxDepth: 2 tree.
+  const revealFileParentInExplorer = useCallback(
+    async (params: {
+      provider: CloudProvider;
+      filePath: string;
+      parentPath: string;
+      fileId?: string;
+      parentFolderId?: string;
+    }) => {
+      const { provider, fileId, parentFolderId } = params;
+      if (!provider || provider === 'all') return;
+
+      const cleanFilePath = fileSystemService.normalizeRelativePath(params.filePath || '');
+      const matchedFile =
+        (fileId
+          ? filesRef.current.find(
+              f => !f.isDirectory && f.cloudProvider === provider && f.cloudFileId === fileId
+            )
+          : undefined) ||
+        (cleanFilePath
+          ? filesRef.current.find(
+              f => !f.isDirectory && f.cloudProvider === provider && f.path === cleanFilePath
+            )
+          : undefined);
+
+      const resolvedParentPath = fileSystemService.normalizeRelativePath(
+        matchedFile?.parentRelativePath || params.parentPath || fileSystemService.getParentPath(cleanFilePath)
+      );
+      const resolvedParentId = matchedFile?.parentId || parentFolderId || undefined;
+
+      if (!resolvedParentPath) {
+        if (matchedFile?.hiddenFromExplorer) {
+          commitFiles(prev =>
+            prev.map(f => (f.id === matchedFile.id ? { ...f, hiddenFromExplorer: false } : f))
+          );
+        }
+        setSelectedFolder({ provider, path: '', folderId: undefined });
+        return;
+      }
+
+      const existingDir = filesRef.current.find(
+        item =>
+          item.isDirectory &&
+          item.path === resolvedParentPath &&
+          (!item.cloudProvider || item.cloudProvider === provider)
+      );
+
+      if (existingDir && existingDir.childrenLoaded !== false) {
+        if (matchedFile?.hiddenFromExplorer) {
+          commitFiles(prev =>
+            prev.map(f => (f.id === matchedFile.id ? { ...f, hiddenFromExplorer: false } : f))
+          );
+        }
+        setSelectedFolder({
+          provider,
+          path: resolvedParentPath,
+          folderId: existingDir.folderId ?? resolvedParentId,
+        });
+        setNavigateToFolderSignal({
+          provider,
+          path: resolvedParentPath,
+          expand: true,
+          nonce: Date.now() + Math.random(),
+        });
+        return;
+      }
+
+      // Ensure intermediate ancestor folders exist (unloaded so Sidebar lazily fetches their siblings)
+      commitFiles(prev =>
+        workspaceFileController.ensureFolderNodes(prev, resolvedParentPath, provider, true, false)
+      );
+
+      await openFolderTargetRef.current?.({
+        provider,
+        driveRoot: true,
+        basePath: resolvedParentPath,
+        baseFolderId: resolvedParentId,
+        maxDepth: 1,
+        silentError: true,
+      });
+
+      const resolvedDir = filesRef.current.find(
+        item =>
+          item.isDirectory &&
+          item.path === resolvedParentPath &&
+          (!item.cloudProvider || item.cloudProvider === provider)
+      );
+
+      if (matchedFile?.hiddenFromExplorer) {
+        commitFiles(prev =>
+          prev.map(f => (f.id === matchedFile.id ? { ...f, hiddenFromExplorer: false } : f))
+        );
+      }
+
+      setSelectedFolder({
+        provider,
+        path: resolvedParentPath,
+        folderId: resolvedDir?.folderId ?? resolvedParentId,
+      });
+      setNavigateToFolderSignal({
+        provider,
+        path: resolvedParentPath,
+        expand: true,
+        nonce: Date.now() + Math.random(),
+      });
+    },
+    [commitFiles]
+  );
+
   // Leak-free status toast helper: clears any pending timer on re-notify and unmount
   const notify = useCallback((msg: string) => {
     if (toastTimerRef.current !== null) {
@@ -499,7 +609,10 @@ export default function App() {
           shortcutTarget.provider === 'all' ||
           provider === shortcutTarget.provider);
 
-      if (shortcutTarget && !matchesShortcutProvider) {
+      if (treeMeta?.revealFileContext) {
+        pendingShortcutTargetRef.current = null;
+        void revealFileParentInExplorer(treeMeta.revealFileContext);
+      } else if (shortcutTarget && !matchesShortcutProvider) {
         // Default save folder targets another drive than the single loaded drive; keep Save As target intact
         pendingShortcutTargetRef.current = null;
         setSelectedFolder({
@@ -992,6 +1105,35 @@ export default function App() {
             ? `Focused ${targetFile.name} (${targetFile.cloudProvider})`
             : `Opened ${targetFile.name} (${targetFile.cloudProvider})`
         );
+
+        // Reveal the file's drive, parent folder, and sibling files/folders in the Explorer sidebar
+        const targetProvider = event.provider;
+        const cleanFilePath = fileSystemService.normalizeRelativePath(
+          event.relativePath || targetFile.path || ''
+        );
+        const targetParentPath = fileSystemService.getParentPath(cleanFilePath);
+        const targetParentId = event.parentFolderId || targetFile.parentId || undefined;
+        const targetFileId = targetFile.cloudFileId || (event.fileId || undefined);
+
+        if (targetProvider && targetProvider !== 'all') {
+          const needsDriveRootSwitch =
+            (selectedDriveRef.current !== targetProvider && selectedDriveRef.current !== 'all') ||
+            !driveRootActiveRef.current;
+
+          void (async () => {
+            if (needsDriveRootSwitch) {
+              setSelectedDrive(targetProvider);
+              await switchDriveRootRef.current?.(targetProvider, 2);
+            }
+            await revealFileParentInExplorer({
+              provider: targetProvider,
+              filePath: cleanFilePath,
+              parentPath: targetParentPath,
+              fileId: targetFileId,
+              parentFolderId: targetParentId,
+            });
+          })();
+        }
         return;
       }
 

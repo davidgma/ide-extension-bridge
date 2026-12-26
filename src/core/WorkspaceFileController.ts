@@ -159,7 +159,8 @@ export class WorkspaceFileController {
     list: readonly CloudFile[],
     parentFolderPath: string,
     targetProvider: CloudProvider,
-    driveRootFlag: boolean
+    driveRootFlag: boolean,
+    defaultChildrenLoaded = true
   ): CloudFile[] {
     const cleanParent = this.fs.normalizeRelativePath(parentFolderPath);
     if (!cleanParent) return [...list];
@@ -185,7 +186,7 @@ export class WorkspaceFileController {
           parentRelativePath: parentOfFolder,
           content: '',
           contentLoaded: true,
-          childrenLoaded: true,
+          childrenLoaded: defaultChildrenLoaded,
           driveRoot: driveRootFlag,
           isDirectory: true,
           cloudProvider: targetProvider,
@@ -245,7 +246,8 @@ export class WorkspaceFileController {
       }
       return (
         prevFile.path === incoming.path &&
-        Boolean(prevFile.driveRoot) === Boolean(incoming.driveRoot)
+        (Boolean(prevFile.driveRoot) === Boolean(incoming.driveRoot) ||
+          (!prevFile.driveRoot && Boolean(incoming.driveRoot)))
       );
     };
 
@@ -267,7 +269,9 @@ export class WorkspaceFileController {
         hiddenFromExplorer: false,
         content: keepExistingContent ? prevMatch.content : item.content,
         contentLoaded: keepExistingContent ? true : item.contentLoaded,
-        isLoadingContent: keepExistingContent ? false : item.isLoadingContent,
+        isLoadingContent: keepExistingContent
+          ? false
+          : Boolean(prevMatch.isLoadingContent || item.isLoadingContent),
         isDirty: Boolean(prevMatch.isDirty),
         externalVersion: prevMatch.externalVersion,
         externalChange: prevMatch.externalChange,
@@ -306,6 +310,7 @@ export class WorkspaceFileController {
   ): CloudFile[] {
     const cleanBase = this.fs.normalizeRelativePath(basePath);
     const existingMap = new Map<string, CloudFile>();
+    const existingFileKeyByCloudId = new Map<string, string>();
 
     for (const item of prevFiles) {
       const key = `${item.isDirectory ? 'dir' : 'file'}:${item.cloudProvider}:${item.path}`;
@@ -321,17 +326,51 @@ export class WorkspaceFileController {
         });
       } else {
         existingMap.set(key, item);
+        if (!item.isDirectory && !item.isUntitled && item.cloudFileId) {
+          existingFileKeyByCloudId.set(`${item.cloudProvider}:${item.cloudFileId}`, key);
+        }
       }
     }
 
     for (const child of childrenItems) {
       const key = `${child.isDirectory ? 'dir' : 'file'}:${child.cloudProvider}:${child.path}`;
-      const prevItem = existingMap.get(key);
-      if (prevItem && !child.isDirectory && prevItem.contentLoaded) {
+      let prevKey = existingMap.has(key) ? key : undefined;
+      if (!prevKey && !child.isDirectory && child.cloudFileId) {
+        prevKey = existingFileKeyByCloudId.get(`${child.cloudProvider}:${child.cloudFileId}`);
+      }
+      const prevItem = prevKey ? existingMap.get(prevKey) : undefined;
+
+      if (prevItem && !child.isDirectory) {
+        // Relink an open/detached or loading file in-place so tabs stay mounted and become visible
+        if (prevKey && prevKey !== key) {
+          existingMap.delete(prevKey);
+        }
+        const keepExistingContent = Boolean(prevItem.contentLoaded || prevItem.isDirty);
         existingMap.set(key, {
-          ...prevItem,
+          ...child,
+          id: prevItem.id,
+          hiddenFromExplorer: false,
+          content: keepExistingContent ? prevItem.content : child.content,
+          contentLoaded: keepExistingContent ? true : child.contentLoaded,
+          isLoadingContent: keepExistingContent
+            ? false
+            : Boolean(prevItem.isLoadingContent || child.isLoadingContent),
+          isDirty: Boolean(prevItem.isDirty),
+          externalVersion: prevItem.externalVersion,
+          externalChange: prevItem.externalChange,
+          binaryUrl: keepExistingContent ? prevItem.binaryUrl : child.binaryUrl,
+          isBinary: prevItem.isBinary ?? child.isBinary,
           size: child.size ?? prevItem.size,
           modifiedMs: child.modifiedMs ?? prevItem.modifiedMs,
+        });
+        if (child.cloudFileId) {
+          existingFileKeyByCloudId.set(`${child.cloudProvider}:${child.cloudFileId}`, key);
+        }
+      } else if (prevItem && child.isDirectory) {
+        existingMap.set(key, {
+          ...child,
+          childrenLoaded: prevItem.childrenLoaded === true ? true : child.childrenLoaded,
+          isLoadingChildren: prevItem.isLoadingChildren,
         });
       } else {
         existingMap.set(key, child);

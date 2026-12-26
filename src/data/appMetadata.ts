@@ -9,7 +9,7 @@
  */
 
 export const APP_NAME = 'FreshFood Rocks IDE' as const;
-export const APP_VERSION = '1.67' as const;
+export const APP_VERSION = '1.68' as const;
 export const APP_AUTHOR = 'David Ma' as const;
 export const APP_COPYRIGHT_YEAR = '2026' as const;
 export const APP_LICENSE_NAME = 'GNU GPLv3' as const;

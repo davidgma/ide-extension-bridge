@@ -80,6 +80,15 @@ export interface H2SaveConflictInfo {
   error: string;
 }
 
+/** Metadata passed when a drive-root workspace load should reveal a launched file's parent folder */
+export interface H2RevealFileContext {
+  provider: CloudProvider;
+  filePath: string;
+  parentPath: string;
+  fileId?: string;
+  parentFolderId?: string;
+}
+
 /** Callback and startup-option surface consumed by H2SessionController */
 export interface H2SessionCallbacks {
   onWorkspaceTreeLoaded?: (
@@ -88,7 +97,7 @@ export interface H2SessionCallbacks {
     rootName: string,
     primaryRelativePath: string,
     launchedItemType: 'folder' | 'file' | 'workspace',
-    meta?: { isLaunchedScope: boolean }
+    meta?: { isLaunchedScope: boolean; revealFileContext?: H2RevealFileContext }
   ) => void;
   onMonarchShortcutLaunched?: (info: { provider: CloudProvider }) => void;
   onDirectSessionStarted?: (info: {
@@ -402,12 +411,13 @@ export class H2SessionController {
       isIncremental?: boolean;
       driveRoot?: boolean;
       isLaunchedScope?: boolean;
+      revealFileContext?: H2RevealFileContext;
       fallbackProvider?: CloudProvider;
       fallbackRootName?: string;
       primaryRelativePathOverride?: string;
       launchedItemTypeOverride?: 'folder' | 'file' | 'workspace';
     }
-  ): void {
+  ): CloudFile[] | null {
     const callbacks = this.getCallbacks();
     const isIncremental = Boolean(options?.isIncremental);
     const driveRootFlag = treeMsg.driveRoot ?? Boolean(options?.driveRoot);
@@ -421,7 +431,7 @@ export class H2SessionController {
         undefined,
         treeMsg.sessionId
       );
-      return;
+      return null;
     }
 
     const provider = treeMsg.provider || options?.fallbackProvider || 'cloud';
@@ -477,9 +487,14 @@ export class H2SessionController {
         rootName,
         primaryRelativePath,
         launchedItemType,
-        { isLaunchedScope: Boolean(options?.isLaunchedScope) }
+        {
+          isLaunchedScope: Boolean(options?.isLaunchedScope),
+          revealFileContext: options?.revealFileContext,
+        }
       );
     }
+
+    return mappedItems;
   }
 
   /** Type 16a/16b: Unobserve active watchers + explicit disconnect + sessionStorage cleanup */
@@ -523,6 +538,7 @@ export class H2SessionController {
     provider,
     driveRoot = false,
     isLaunchedScope = false,
+    revealFileContext,
     basePath,
     baseFolderId,
     maxDepth = 2,
@@ -533,15 +549,16 @@ export class H2SessionController {
     provider?: CloudProvider;
     driveRoot?: boolean;
     isLaunchedScope?: boolean;
+    revealFileContext?: H2RevealFileContext;
     basePath?: string;
     baseFolderId?: string;
     maxDepth?: number;
     primaryRelativePathOverride?: string;
     launchedItemTypeOverride?: 'folder' | 'file' | 'workspace';
     fallbackRootName?: string;
-  } = {}): Promise<void> => {
+  } = {}): Promise<CloudFile[] | null> => {
     const client = this.client;
-    if (!client || !client.sessionId) return;
+    if (!client || !client.sessionId) return null;
 
     try {
       const res = await client.requestTree({
@@ -551,18 +568,19 @@ export class H2SessionController {
         baseFolderId,
         maxDepth,
       });
-      if (this.client !== client) return;
-      this.applyTreeResult(res, {
+      if (this.client !== client) return null;
+      return this.applyTreeResult(res, {
         isIncremental: Boolean(basePath),
         driveRoot,
         isLaunchedScope,
+        revealFileContext,
         fallbackProvider: provider,
         fallbackRootName,
         primaryRelativePathOverride,
         launchedItemTypeOverride,
       });
     } catch (err) {
-      if (this.client !== client) return;
+      if (this.client !== client) return null;
       const errorMessage = getErrorMessage(err, 'Tree request failed');
       this.logger.log(
         'event',
@@ -573,8 +591,27 @@ export class H2SessionController {
         client.sessionId
       );
       this.getCallbacks().onStartupSkippedNotice?.(`Could not load drive tree: ${errorMessage}`);
+      return null;
     }
   };
+
+  /**
+   * Resolves a drive-root-relative path from an optional launchedScope rootPath and a file path,
+   * avoiding duplicate prefixing when primaryRelativePath is already drive-root-relative.
+   */
+  private resolveDriveFilePath(rootPath?: string, filePath?: string): string {
+    const cleanRoot = this.fs.normalizeRelativePath(rootPath || '');
+    const cleanFile = this.fs.normalizeRelativePath(filePath || '');
+    if (!cleanRoot) return cleanFile;
+    if (!cleanFile) return cleanRoot;
+    if (cleanFile === cleanRoot || cleanFile.startsWith(`${cleanRoot}/`)) {
+      return cleanFile;
+    }
+    if (cleanRoot.endsWith(`/${cleanFile}`)) {
+      return cleanRoot;
+    }
+    return this.fs.normalizeRelativePath(`${cleanRoot}/${cleanFile}`);
+  }
 
   /** Switch to full root of any connected drive (driveRoot: true) */
   public switchDriveRoot = async (provider: CloudProvider, maxDepth = 2): Promise<void> => {
@@ -829,7 +866,7 @@ export class H2SessionController {
               loadingTree: true,
             });
           }
-          await this.requestWorkspaceTree({
+          const scopedItems = await this.requestWorkspaceTree({
             provider: effectiveProvider,
             driveRoot: false,
             isLaunchedScope: Boolean(scope && !isMonarchShortcut),
@@ -838,6 +875,74 @@ export class H2SessionController {
             launchedItemTypeOverride: effectiveItemType,
             fallbackRootName: effectiveRootName,
           });
+
+          // For cold single-file launches, automatically expand the Explorer to the full drive root
+          // so sibling files and surrounding folders are visible, falling back cleanly if denied.
+          if (
+            !isDirectMode &&
+            !isMonarchShortcut &&
+            effectiveItemType === 'file' &&
+            effectiveProvider &&
+            effectiveProvider !== 'all' &&
+            generation === this.connectionGeneration &&
+            this.client === client
+          ) {
+            const scopedFile =
+              scopedItems?.find(
+                item => !item.isDirectory && item.path === normalizedPrimaryPath
+              ) || scopedItems?.find(item => !item.isDirectory);
+            const driveFilePath = this.resolveDriveFilePath(
+              scope?.rootPath,
+              scopedFile?.path || normalizedPrimaryPath
+            );
+            const parentPath = this.fs.getParentPath(driveFilePath);
+            const parentFolderId = scopedFile?.parentId || scope?.rootFolderId || undefined;
+
+            try {
+              const driveTreeRes = await client.requestTree({
+                provider: effectiveProvider,
+                driveRoot: true,
+                maxDepth: 2,
+              });
+              if (
+                generation === this.connectionGeneration &&
+                this.client === client &&
+                driveTreeRes.success
+              ) {
+                this.applyTreeResult(driveTreeRes, {
+                  isIncremental: false,
+                  driveRoot: true,
+                  isLaunchedScope: false,
+                  fallbackProvider: effectiveProvider,
+                  fallbackRootName: `${effectiveProvider} Root`,
+                  launchedItemTypeOverride: 'workspace',
+                  primaryRelativePathOverride: '',
+                  revealFileContext: {
+                    provider: effectiveProvider,
+                    filePath: driveFilePath,
+                    parentPath,
+                    fileId: scopedFile?.cloudFileId,
+                    parentFolderId,
+                  },
+                });
+              }
+            } catch (driveErr) {
+              // Restricted single-file session refused driveRoot: true — stay cleanly on scoped view
+              this.logger.log(
+                'event',
+                'H2_SYSTEM_EVENT',
+                {
+                  message:
+                    'Drive root context unavailable for single-file launch; keeping launched file scope.',
+                  provider: effectiveProvider,
+                  error: getErrorMessage(driveErr, 'driveRoot request rejected'),
+                },
+                'received',
+                undefined,
+                res.sessionId
+              );
+            }
+          }
         } else if (startupMode === 'single' && canLoadSingleDrive) {
           callbacks.onDirectSessionStarted?.({
             provider: chosenDrive,
